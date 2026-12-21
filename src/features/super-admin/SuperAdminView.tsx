@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { QRCodeSVG } from "qrcode.react";
 import type {
   BusinessMode,
   EnrollTenantRequest,
@@ -12,19 +11,23 @@ interface Props {
   activeTenant: TenantDto | null;
   busy: boolean;
   includeInactive: boolean;
-  onToggleIncludeInactive: (value: boolean) => void;
+  onToggleIncludeInactive: (next: boolean) => void;
   onSelectTenant: (tenantId: string) => void;
-  onEnrollTenant: (req: EnrollTenantRequest) => Promise<void>;
+  onEnrollTenant: (payload: EnrollTenantRequest) => Promise<void>;
   onUpdatePlan: (tenantId: string, plan: SubscriptionPlan) => Promise<void>;
+  onToggleTenantActive: (tenantId: string, isActive: boolean) => Promise<void>;
 }
 
 export function SuperAdminView({
   tenants,
   activeTenant,
   busy,
+  includeInactive,
+  onToggleIncludeInactive,
   onSelectTenant,
   onEnrollTenant,
   onUpdatePlan,
+  onToggleTenantActive,
 }: Props) {
   const [name, setName] = useState("");
   const [handoffTarget, setHandoffTarget] = useState("Kitchen KDS");
@@ -32,15 +35,18 @@ export function SuperAdminView({
   const [postalCode, setPostalCode] = useState("411057");
   const [mode, setMode] = useState<BusinessMode>("order_queue");
   const [plan, setPlan] = useState<SubscriptionPlan>("FREE");
-  const [whatsAppAddon, setWhatsAppAddon] = useState(false);
+  const [whatsappAddon, setWhatsappAddon] = useState(false);
 
-  const qrUrl = activeTenant
+  const qrUrl = activeTenant?.slug
     ? `${window.location.origin}/#/q/${activeTenant.slug}`
-    : "";
+    : activeTenant
+      ? `${window.location.origin}/?tenant=${activeTenant.id}`
+      : "";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+
     await onEnrollTenant({
       name: name.trim(),
       handoffTarget: handoffTarget.trim() || undefined,
@@ -49,131 +55,196 @@ export function SuperAdminView({
       postalCode: postalCode.trim() || undefined,
       mode,
       plan,
+      whatsAppAddon: whatsappAddon,
     });
+
     setName("");
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-12">
-      <form
-        onSubmit={(e) => void handleSubmit(e)}
-        className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900 p-5 lg:col-span-5"
-      >
-        <h2 className="text-lg font-bold text-white">Onboard Tenant & QR</h2>
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="Tenant Name"
-          className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-        />
-        <input
-          value={handoffTarget}
-          onChange={(e) => setHandoffTarget(e.target.value)}
-          placeholder="Handoff Target (e.g. Dr. Rao Cabin 2 / Kitchen KDS)"
-          className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-        />
-        <div className="grid grid-cols-2 gap-2">
+    <div className="space-y-6">
+      <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white">
+              Onboard New Tenant
+            </h2>
+            <p className="text-xs text-slate-400">
+              Always available even when zero tenants exist.
+            </p>
+          </div>
+          {qrUrl && (
+            <div className="text-xs text-emerald-300 break-all">
+              QR Link: {qrUrl}
+            </div>
+          )}
+        </div>
+
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
+        >
           <input
+            type="text"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Business / Clinic name"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          />
+          <input
+            type="text"
+            value={handoffTarget}
+            onChange={(e) => setHandoffTarget(e.target.value)}
+            placeholder="Handoff target"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          />
+          <input
+            type="text"
             value={locality}
             onChange={(e) => setLocality(e.target.value)}
             placeholder="Locality"
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           />
           <input
+            type="text"
             value={postalCode}
             onChange={(e) => setPostalCode(e.target.value)}
-            placeholder="PIN Code"
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            placeholder="Postal / PIN code"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           />
-        </div>
-        <div className="grid grid-cols-2 gap-2">
           <select
             value={mode}
             onChange={(e) => setMode(e.target.value as BusinessMode)}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           >
-            <option value="order_queue">order_queue</option>
-            <option value="queue_only">queue_only</option>
+            <option value="order_queue">order_queue (Retail / F&amp;B)</option>
+            <option value="queue_only">queue_only (Clinic / OPD)</option>
           </select>
           <select
             value={plan}
             onChange={(e) => setPlan(e.target.value as SubscriptionPlan)}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           >
             <option value="FREE">FREE</option>
-            <option value="BASIC">BASIC</option>
             <option value="PRO">PRO</option>
+            <option value="ENTERPRISE">ENTERPRISE</option>
           </select>
-        </div>
-        // Inside form:
-        <label className="flex items-center gap-2 text-xs text-slate-300">
-          <input
-            type="checkbox"
-            checked={whatsAppAddon}
-            onChange={(e) => setWhatsAppAddon(e.target.checked)}
-          />
-          Enable WhatsApp Add-on
-        </label>
-        <button
-          type="submit"
-          disabled={busy}
-          className="w-full rounded-xl bg-emerald-500 py-2.5 text-sm font-black text-slate-950 disabled:opacity-50"
-        >
-          {busy ? "Saving..." : "Create Tenant & Generate QR"}
-        </button>
-      </form>
 
-      <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5 lg:col-span-7">
-        {activeTenant && (
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-950 p-4">
-            <div>
-              <p className="text-xs font-bold uppercase text-emerald-400">
-                Active Customer QR
-              </p>
-              <p className="font-bold text-white">{activeTenant.name}</p>
-              <p className="break-all text-xs text-slate-400">{qrUrl}</p>
-            </div>
-            <div className="rounded-xl bg-white p-2.5">
-              <QRCodeSVG value={qrUrl} size={112} />
-            </div>
-          </div>
-        )}
+          <label className="flex items-center gap-2 text-sm text-slate-300 sm:col-span-2 lg:col-span-2">
+            <input
+              type="checkbox"
+              checked={whatsappAddon}
+              onChange={(e) => setWhatsappAddon(e.target.checked)}
+              className="rounded border-slate-600 bg-slate-800"
+            />
+            Enable WhatsApp delay / token alerts add-on
+          </label>
 
-        {tenants.map((t) => (
-          <div
-            key={t.id}
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950 p-3.5"
+          <button
+            type="submit"
+            disabled={busy}
+            className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
           >
-            <div>
-              <p className="font-bold text-white">{t.name}</p>
-              <p className="text-xs text-slate-400">
-                {[t.locality, t.postalCode].filter(Boolean).join(" • ")} •{" "}
-                {t.handoffTarget ?? t.mode}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={t.plan}
-                onChange={(e) =>
-                  void onUpdatePlan(t.id, e.target.value as SubscriptionPlan)
-                }
-                className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-bold text-white"
+            {busy ? "Saving..." : "Enroll Tenant"}
+          </button>
+        </form>
+      </section>
+
+      <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-base font-semibold text-white">
+            Tenants ({tenants.length})
+          </h2>
+          <label className="flex items-center gap-2 text-sm text-slate-300">
+            <input
+              type="checkbox"
+              checked={includeInactive}
+              onChange={(e) => onToggleIncludeInactive(e.target.checked)}
+              className="rounded border-slate-600 bg-slate-800"
+            />
+            Show inactive tenants
+          </label>
+        </div>
+
+        <div className="space-y-2">
+          {tenants.map((tenant) => {
+            const isSelected = activeTenant?.id === tenant.id;
+            return (
+              <div
+                key={tenant.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 px-4 py-3"
               >
-                <option value="FREE">FREE</option>
-                <option value="BASIC">BASIC</option>
-                <option value="PRO">PRO</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => onSelectTenant(t.id)}
-                className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-emerald-300"
-              >
-                Select
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-slate-100">
+                      {tenant.name}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-xs ${
+                        tenant.isActive
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {tenant.isActive ? "Active" : "Inactive"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    {tenant.mode} · {tenant.plan}
+                    {tenant.postalCode ? ` · ${tenant.postalCode}` : ""}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={tenant.plan as SubscriptionPlan}
+                    disabled={busy}
+                    onChange={(e) =>
+                      void onUpdatePlan(
+                        tenant.id,
+                        e.target.value as SubscriptionPlan,
+                      )
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
+                  >
+                    <option value="FREE">FREE</option>
+                    <option value="PRO">PRO</option>
+                    <option value="ENTERPRISE">ENTERPRISE</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => onSelectTenant(tenant.id)}
+                    className={`rounded-lg px-3 py-1.5 text-xs ${
+                      isSelected
+                        ? "bg-sky-500 font-medium text-slate-950"
+                        : "bg-slate-800 text-slate-200"
+                    }`}
+                  >
+                    Select
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void onToggleTenantActive(tenant.id, !tenant.isActive)
+                    }
+                    className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                      tenant.isActive
+                        ? "bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"
+                        : "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                    }`}
+                  >
+                    {tenant.isActive ? "Deactivate" : "Activate"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
     </div>
   );
 }

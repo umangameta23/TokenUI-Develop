@@ -24,6 +24,12 @@ export interface TokenDto {
   totalMinor: number;
   serviceDate: string;
   createdAt: string;
+  slug?: string;
+  name: string;
+  mode: "order_queue" | "queue_only";
+  plan: string;
+  defaultQueueId?: string | null;
+  isActive: boolean;
 }
 
 export interface TenantDto {

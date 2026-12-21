@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { tokenFlowApi } from "./api/tokenFlowClient";
-import { createTokenHubConnection } from "./realtime/tokenHub";
+import { CustomerQrView } from "./features/customer-qr/CustomerQrView";
 import { SuperAdminView } from "./features/super-admin/SuperAdminView";
 import { TenantPortalView } from "./features/tenant-portal/TenantPortalView";
-import { CustomerQrView } from "./features/customer-qr/CustomerQrView";
 import { TvBoardView } from "./features/tv-board/TvBoardView";
 import type {
-  BusinessMode,
   CatalogItemDto,
   DailyWrapUpDto,
   EnrollTenantRequest,
@@ -18,193 +16,181 @@ import type {
 } from "./types/api";
 
 type Surface = "customer" | "vendor" | "ops" | "tv";
-const SLUG_CACHE_KEY = "tokenflow_slug_map_v1";
 
-function parseRoute() {
-  const hash = window.location.hash.replace(/^#/, "");
-  const qrMatch = hash.match(/^\/q\/([a-z0-9-]+)/i);
-  if (qrMatch) {
-    return {
-      surface: "customer" as Surface,
-      lockedCustomerQr: true,
-      slug: qrMatch[1].toLowerCase(),
-    };
+interface CustomerLocationFilter {
+  lat?: number;
+  lng?: number;
+  postalCode?: string;
+}
+
+function getInitialSurface(): Surface {
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view");
+  if (params.get("tenant") || params.get("t") || view === "customer") {
+    return "customer";
   }
-  if (hash === "/vendor")
-    return {
-      surface: "vendor" as Surface,
-      lockedCustomerQr: false,
-      slug: null,
-    };
-  if (hash === "/ops")
-    return { surface: "ops" as Surface, lockedCustomerQr: false, slug: null };
-  if (hash === "/tv")
-    return { surface: "tv" as Surface, lockedCustomerQr: false, slug: null };
-  return {
-    surface: "customer" as Surface,
-    lockedCustomerQr: false,
-    slug: null,
-  };
+  if (view === "tv") return "tv";
+
+  const saved = window.sessionStorage.getItem(
+    "tokenflow_surface",
+  ) as Surface | null;
+  if (saved === "ops" || saved === "vendor" || saved === "tv") {
+    return saved;
+  }
+  return "customer";
+}
+
+function getInitialCustomerLocation(): CustomerLocationFilter {
+  const params = new URLSearchParams(window.location.search);
+  const latRaw = params.get("lat");
+  const lngRaw = params.get("lng");
+  const postalCode = params.get("postalCode")?.trim() || undefined;
+
+  const lat =
+    latRaw !== null && latRaw !== "" && !Number.isNaN(Number(latRaw))
+      ? Number(latRaw)
+      : undefined;
+  const lng =
+    lngRaw !== null && lngRaw !== "" && !Number.isNaN(Number(lngRaw))
+      ? Number(lngRaw)
+      : undefined;
+
+  return { lat, lng, postalCode };
 }
 
 export function App() {
-  const route = useMemo(() => parseRoute(), []);
-  const [surface, setSurface] = useState<Surface>(route.surface);
-  const [tenants, setTenants] = useState<TenantDto[]>([]);
-  const [selectedTenantId, setSelectedTenantId] = useState<string>("");
-  const [locationQuery, setLocationQuery] = useState("411057");
-  const [modeFilter, setModeFilter] = useState<"all" | BusinessMode>("all");
-  const [catalog, setCatalog] = useState<CatalogItemDto[]>([]);
-  const [tokens, setTokens] = useState<TokenDto[]>([]);
-  const [activeToken, setActiveToken] = useState<TokenDto | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [banner, setBanner] = useState<string | null>(null);
-  const [includeInactiveInOps, setIncludeInactiveInOps] = useState(false);
-  const [lastToken, setLastToken] = useState<TokenDto | null>(null);
-  const [wrapUp, setWrapUp] = useState<DailyWrapUpDto | null>(null);
+  const [isCustomerQrLocked] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return Boolean(
+      params.get("tenant") ||
+      params.get("t") ||
+      params.get("view") === "customer",
+    );
+  });
 
-  const activeTenant = useMemo(
-    () => tenants.find((t) => t.id === selectedTenantId) ?? tenants[0] ?? null,
-    [tenants, selectedTenantId],
+  const [surface, setSurface] = useState<Surface>(getInitialSurface);
+  const [tenants, setTenants] = useState<TenantDto[]>([]);
+  const [selectedTenantId, setSelectedTenantId] = useState<string | null>(
+    () => {
+      const params = new URLSearchParams(window.location.search);
+      return params.get("tenant") ?? params.get("t");
+    },
   );
 
-  const loadTenants = useCallback(async () => {
-    try {
-      const rows = await tokenFlowApi.listTenants({
-        postalCode: locationQuery.trim() || undefined,
-        mode: modeFilter === "all" ? undefined : modeFilter,
-        includeInactive: surface === "ops" ? includeInactiveInOps : false,
-      });
-      setTenants(rows);
+  const [includeInactiveInOps, setIncludeInactiveInOps] = useState(true);
+  const [customerLocation, setCustomerLocation] =
+    useState<CustomerLocationFilter>(getInitialCustomerLocation);
 
-      const slugMap: Record<string, string> = {};
-      for (const row of rows) slugMap[row.slug.toLowerCase()] = row.id;
-      localStorage.setItem(SLUG_CACHE_KEY, JSON.stringify(slugMap));
+  const [catalog, setCatalog] = useState<CatalogItemDto[]>([]);
+  const [tokens, setTokens] = useState<TokenDto[]>([]);
+  const [lastToken, setLastToken] = useState<TokenDto | null>(null);
+  const [wrapUp, setWrapUp] = useState<DailyWrapUpDto | null>(null);
+  const [busy, setBusy] = useState(false);
 
-      if (route.slug) {
-        const cached = JSON.parse(
-          localStorage.getItem(SLUG_CACHE_KEY) || "{}",
-        ) as Record<string, string>;
-        const matched = rows.find((t) => t.slug.toLowerCase() === route.slug);
-        if (matched) setSelectedTenantId(matched.id);
-        else if (cached[route.slug]) setSelectedTenantId(cached[route.slug]);
-      } else if (
-        rows.length > 0 &&
-        !rows.some((t) => t.id === selectedTenantId)
-      ) {
-        setSelectedTenantId(rows[0].id);
-      }
-    } catch (err) {
-      setBanner(
-        err instanceof Error ? err.message : "Unable to load tenants from API.",
+  const activeTenant = useMemo(() => {
+    if (!tenants.length) return null;
+
+    if (selectedTenantId) {
+      const matched = tenants.find(
+        (t) => t.id === selectedTenantId || t.slug === selectedTenantId,
       );
+      if (matched) return matched;
     }
-  }, [
-    locationQuery,
-    modeFilter,
-    surface,
-    includeInactiveInOps,
-    route.slug,
-    selectedTenantId,
-  ]);
 
-  useEffect(() => {
-    void loadTenants();
-  }, [loadTenants]);
+    return tenants.find((t) => t.isActive) ?? tenants[0];
+  }, [tenants, selectedTenantId]);
 
-  const loadCatalog = useCallback(async () => {
-    if (!activeTenant?.id) return;
-    try {
-      const items = await tokenFlowApi.getCatalog(activeTenant.id, true);
-      setCatalog(items);
-    } catch {
-      setCatalog([]);
-    }
-  }, [activeTenant?.id]);
+  const navigateSurface = (next: Surface) => {
+    if (isCustomerQrLocked && next !== "customer") return;
+    setSurface(next);
+    window.sessionStorage.setItem("tokenflow_surface", next);
+  };
 
-  useEffect(() => {
-    if (!activeTenant?.id) return;
-    let cancelled = false;
-
-    (async () => {
-      try {
-        const [items, queueTokens] = await Promise.all([
-          tokenFlowApi.getCatalog(activeTenant.id, true),
-          activeTenant.defaultQueueId
-            ? tokenFlowApi.listQueueTokens(activeTenant.defaultQueueId)
-            : Promise.resolve([]),
-        ]);
-        if (cancelled) return;
-        setCatalog(items);
-        setTokens(queueTokens);
-      } catch {
-        if (!cancelled) {
-          setCatalog([]);
-          setTokens([]);
-        }
-      }
-    })();
-
-    const conn = createTokenHubConnection(
-      activeTenant.id,
-      (created) =>
-        setTokens((prev) =>
-          prev.some((x) => x.id === created.id) ? prev : [created, ...prev],
-        ),
-      (updated) => {
-        setTokens((prev) =>
-          prev.map((x) => (x.id === updated.id ? updated : x)),
-        );
-        setActiveToken((curr) => (curr?.id === updated.id ? updated : curr));
-      },
-    );
-
-    return () => {
-      cancelled = true;
-      void conn.stop();
-    };
-  }, [activeTenant?.id, activeTenant?.defaultQueueId]);
-
-  const handleEnrollTenant = async (req: EnrollTenantRequest) => {
+  // 1. Ops loader: fetches active + inactive tenants when includeInactiveInOps is true
+  const loadTenantsForOps = useCallback(async () => {
     setBusy(true);
     try {
-      const created = await tokenFlowApi.enrollTenant(req);
-      await loadTenants();
-      setSelectedTenantId(created.id);
-      setBanner(`Onboarded ${created.name} • QR: #/q/${created.slug}`);
-    } catch (err) {
-      setBanner(
-        err instanceof Error ? err.message : "Tenant enrollment failed.",
+      const list = await tokenFlowApi.listTenants({
+        includeInactive: includeInactiveInOps,
+      });
+      setTenants(list);
+    } finally {
+      setBusy(false);
+    }
+  }, [includeInactiveInOps]);
+
+  // 2. Customer loader: fetches active tenants only, optionally filtered by lat/lng/postalCode
+  const loadTenantsForCustomer = useCallback(
+    async (overrides?: CustomerLocationFilter) => {
+      const merged: CustomerLocationFilter = {
+        lat:
+          overrides?.lat !== undefined ? overrides.lat : customerLocation.lat,
+        lng:
+          overrides?.lng !== undefined ? overrides.lng : customerLocation.lng,
+        postalCode:
+          overrides?.postalCode !== undefined
+            ? overrides.postalCode
+            : customerLocation.postalCode,
+      };
+
+      setBusy(true);
+      try {
+        const list = await tokenFlowApi.listTenants({
+          includeInactive: false,
+          lat: merged.lat,
+          lng: merged.lng,
+          postalCode: merged.postalCode,
+        });
+        setTenants(list);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [customerLocation.lat, customerLocation.lng, customerLocation.postalCode],
+  );
+
+  useEffect(() => {
+    if (surface === "ops") {
+      void loadTenantsForOps();
+    } else {
+      void loadTenantsForCustomer();
+    }
+  }, [surface, loadTenantsForOps, loadTenantsForCustomer]);
+
+  useEffect(() => {
+    if (!activeTenant) {
+      setCatalog([]);
+      setTokens([]);
+      return;
+    }
+
+    const queueId = activeTenant.defaultQueueId ?? activeTenant.id;
+    void Promise.all([
+      tokenFlowApi.getCatalog(activeTenant.id, true),
+      tokenFlowApi.listQueueTokens(queueId),
+    ])
+      .then(([catalogItems, queueTokens]) => {
+        setCatalog(catalogItems);
+        setTokens(queueTokens);
+      })
+      .catch(() => {
+        // Keep existing UI state on transient fetch failures
+      });
+  }, [activeTenant]);
+
+  const handleToggleTenantActive = async (
+    tenantId: string,
+    isActive: boolean,
+  ) => {
+    setBusy(true);
+    try {
+      const updated = await tokenFlowApi.setTenantActive(tenantId, isActive);
+      setTenants((prev) =>
+        prev.map((t) => (t.id === updated.id ? updated : t)),
       );
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleUpdatePlan = async (tenantId: string, plan: SubscriptionPlan) => {
-    try {
-      await tokenFlowApi.updateTenantPlan(tenantId, plan);
-      await loadTenants();
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : "Plan update failed.");
-    }
-  };
-
-  const upsertToken = (token: TokenDto) => {
-    setActiveToken(token);
-    setTokens((prev) =>
-      prev.some((x) => x.id === token.id)
-        ? prev.map((x) => (x.id === token.id ? token : x))
-        : [token, ...prev],
-    );
-  };
-
-  const navigateSurface = (next: Surface) => {
-    setSurface(next);
-    if (next === "vendor") window.location.hash = "#/vendor";
-    else if (next === "ops") window.location.hash = "#/ops";
-    else if (next === "tv") window.location.hash = "#/tv";
-    else if (activeTenant) window.location.hash = `#/q/${activeTenant.slug}`;
   };
 
   const handleCreateTokenFromQr = async (payload: {
@@ -213,24 +199,25 @@ export function App() {
     metadata: Record<string, string>;
     items: TokenItemInput[];
   }) => {
-    if (!activeTenant) return;
+    if (!activeTenant || !activeTenant.isActive) return;
 
-    const queueId = activeTenant.defaultQueueId;
-    if (!queueId) return;
+    const queueId = activeTenant.defaultQueueId ?? activeTenant.id;
+    setBusy(true);
+    try {
+      const created = await tokenFlowApi.createToken(queueId, {
+        tenantId: activeTenant.id,
+        queueId,
+        customerName: payload.customerName,
+        customerPhoneE164: payload.customerPhoneE164,
+        metadata: payload.metadata,
+        items: payload.items,
+      });
 
-    const created = await tokenFlowApi.createToken(queueId, {
-      tenantId: activeTenant.id,
-      queueId,
-      customerName: payload.customerName,
-      customerPhoneE164: payload.customerPhoneE164,
-      metadata: payload.metadata,
-      items: payload.items,
-    });
-
-    if (created) {
       setLastToken(created);
       const refreshed = await tokenFlowApi.listQueueTokens(queueId);
       setTokens(refreshed);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -239,6 +226,7 @@ export function App() {
     status: TokenStatus,
   ) => {
     if (!activeTenant) return;
+
     setBusy(true);
     try {
       const updated = await tokenFlowApi.updateTokenStatus(
@@ -246,9 +234,7 @@ export function App() {
         tokenId,
         { status },
       );
-
       setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-
       if (lastToken?.id === updated.id) {
         setLastToken(updated);
       }
@@ -257,8 +243,32 @@ export function App() {
     }
   };
 
+  const handleEnrollTenant = async (payload: EnrollTenantRequest) => {
+    setBusy(true);
+    try {
+      const created = await tokenFlowApi.enrollTenant(payload);
+      setTenants((prev) => [created, ...prev]);
+      setSelectedTenantId(created.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdatePlan = async (tenantId: string, plan: SubscriptionPlan) => {
+    setBusy(true);
+    try {
+      const updated = await tokenFlowApi.updatePlan(tenantId, plan);
+      setTenants((prev) =>
+        prev.map((t) => (t.id === updated.id ? updated : t)),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRunWrapUp = async () => {
     if (!activeTenant) return;
+
     setBusy(true);
     try {
       const serviceDate = new Date().toISOString().slice(0, 10);
@@ -271,66 +281,131 @@ export function App() {
     }
   };
 
+  const handleUseCurrentLocation = () => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const next = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        };
+        setCustomerLocation((prev) => ({ ...prev, ...next }));
+        void loadTenantsForCustomer(next);
+      },
+      () => {
+        // Ignore denied permission; postal code or default list remains active
+      },
+    );
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {!route.lockedCustomerQr && (
-        <header className="sticky top-0 z-20 border-b border-slate-800 bg-slate-900/95 backdrop-blur">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-            <div>
-              <span className="font-black text-white">TokenFlow</span>
-              {activeTenant && (
-                <span className="ml-2 rounded bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-300">
-                  {activeTenant.name} • {activeTenant.mode} •{" "}
-                  {activeTenant.plan}
-                </span>
-              )}
-            </div>
-            <nav className="flex flex-wrap gap-2">
-              {(
-                [
-                  ["customer", "Customer QR"],
-                  ["vendor", "Tenant Admin"],
-                  ["ops", "Super Admin"],
-                  ["tv", "TV Display"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => navigateSurface(key)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
-                    surface === key
-                      ? "bg-emerald-500 text-slate-950"
-                      : "bg-slate-800 text-slate-200 hover:bg-slate-700"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </nav>
-          </div>
-        </header>
-      )}
+      <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/80 px-6 py-4">
+        <div>
+          <h1 className="text-lg font-semibold text-emerald-400">TokenFlow</h1>
+          <p className="text-xs text-slate-400">
+            {activeTenant
+              ? `${activeTenant.name} · ${activeTenant.mode}`
+              : "Zero-login queue & order flow"}
+          </p>
+        </div>
 
-      {banner && (
-        <div className="mx-auto mt-4 max-w-7xl px-4">
-          <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200">
-            <span>{banner}</span>
+        {!isCustomerQrLocked && (
+          <nav className="flex gap-2">
             <button
               type="button"
-              onClick={() => setBanner(null)}
-              className="text-xs font-bold"
+              onClick={() => navigateSurface("customer")}
+              className={`rounded-lg px-3 py-1.5 text-sm ${
+                surface === "customer"
+                  ? "bg-emerald-500 font-medium text-slate-950"
+                  : "bg-slate-800 text-slate-300"
+              }`}
             >
-              Close
+              Customer QR
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSurface("vendor")}
+              className={`rounded-lg px-3 py-1.5 text-sm ${
+                surface === "vendor"
+                  ? "bg-sky-500 font-medium text-slate-950"
+                  : "bg-slate-800 text-slate-300"
+              }`}
+            >
+              Tenant Portal
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSurface("tv")}
+              className={`rounded-lg px-3 py-1.5 text-sm ${
+                surface === "tv"
+                  ? "bg-indigo-500 font-medium text-slate-950"
+                  : "bg-slate-800 text-slate-300"
+              }`}
+            >
+              TV Board
+            </button>
+            {surface === "ops" && (
+              <button
+                type="button"
+                onClick={() => navigateSurface("ops")}
+                className="rounded-lg bg-amber-500 px-3 py-1.5 text-sm font-medium text-slate-950"
+              >
+                Super Admin
+              </button>
+            )}
+          </nav>
+        )}
+      </header>
+
+      <main className="mx-auto max-w-6xl space-y-4 p-6">
+        {surface === "customer" && !selectedTenantId && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+            <input
+              type="text"
+              value={customerLocation.postalCode ?? ""}
+              onChange={(e) =>
+                setCustomerLocation((prev) => ({
+                  ...prev,
+                  postalCode: e.target.value,
+                }))
+              }
+              placeholder="Postal / PIN code (optional)"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={() => void loadTenantsForCustomer()}
+              className="rounded-lg bg-slate-800 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-700"
+            >
+              Apply PIN
+            </button>
+            <button
+              type="button"
+              onClick={handleUseCurrentLocation}
+              className="rounded-lg bg-emerald-500/20 px-3 py-1.5 text-sm text-emerald-300 hover:bg-emerald-500/30"
+            >
+              Use nearby GPS
             </button>
           </div>
-        </div>
-      )}
+        )}
 
-      <main className="mx-auto max-w-7xl px-4 py-6">
-        {!activeTenant ? (
+        {surface === "ops" ? (
+          <SuperAdminView
+            tenants={tenants}
+            activeTenant={activeTenant}
+            busy={busy}
+            includeInactive={includeInactiveInOps}
+            onToggleIncludeInactive={setIncludeInactiveInOps}
+            onSelectTenant={setSelectedTenantId}
+            onEnrollTenant={handleEnrollTenant}
+            onUpdatePlan={handleUpdatePlan}
+            onToggleTenantActive={handleToggleTenantActive}
+          />
+        ) : !activeTenant ? (
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-300">
-            Loading tenants from API or waiting for first tenant enrollment...
+            No active tenants available right now. Open Super Admin to onboard
+            or activate a tenant.
           </div>
         ) : surface === "customer" ? (
           <CustomerQrView
@@ -349,17 +424,6 @@ export function App() {
             onUpdateStatus={handleUpdateTokenStatus}
             onRunWrapUp={handleRunWrapUp}
           />
-        ) : surface === "ops" ? (
-          <SuperAdminView
-            tenants={tenants}
-            activeTenant={activeTenant}
-            busy={busy}
-            includeInactive={includeInactiveInOps}
-            onToggleIncludeInactive={setIncludeInactiveInOps}
-            onSelectTenant={setSelectedTenantId}
-            onEnrollTenant={handleEnrollTenant}
-            onUpdatePlan={handleUpdatePlan}
-          />
         ) : (
           <TvBoardView tenantName={activeTenant.name} tokens={tokens} />
         )}
@@ -367,5 +431,3 @@ export function App() {
     </div>
   );
 }
-
-export default App;

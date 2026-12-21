@@ -10,59 +10,68 @@ import type {
   UpsertCatalogItemRequest,
 } from "../types/api";
 
-export const API_BASE =
-  import.meta.env.VITE_API_BASE_URL ?? "https://localhost:7033";
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(
+  /\/$/,
+  "",
+);
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
+export interface ListTenantsParams {
+  includeInactive?: boolean;
+  lat?: number;
+  lng?: number;
+  postalCode?: string;
+}
 
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`API ${res.status}: ${text || res.statusText}`);
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
   }
 
-  return res.json() as Promise<T>;
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers,
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    throw new Error(
+      errorText || `Request failed with status ${response.status}`,
+    );
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  return (await response.json()) as T;
 }
 
 export const tokenFlowApi = {
-  listTenants: (params?: {
-    postalCode?: string;
-    city?: string;
-    mode?: "queue_only" | "order_queue";
-    includeInactive?: boolean;
-  }) => {
-    const q = new URLSearchParams();
-    if (params?.postalCode) q.set("postalCode", params.postalCode);
-    if (params?.city) q.set("city", params.city);
-    if (params?.mode) q.set("mode", params.mode);
-    if (params?.includeInactive !== undefined) {
-      q.set("includeInactive", String(params.includeInactive));
-    }
-    const suffix = q.toString() ? `?${q.toString()}` : "";
-    return request<TenantDto[]>(`/api/tenants${suffix}`);
+  // Shared tenant list:
+  // - Super Admin (ops): { includeInactive: true }
+  // - Customer (QR/nearby): { includeInactive: false, lat, lng, postalCode }
+  listTenants: (params: ListTenantsParams = {}) => {
+    const qs = new URLSearchParams();
+    if (params.includeInactive) qs.set("includeInactive", "true");
+    if (params.lat !== undefined) qs.set("lat", String(params.lat));
+    if (params.lng !== undefined) qs.set("lng", String(params.lng));
+    if (params.postalCode?.trim())
+      qs.set("postalCode", params.postalCode.trim());
+
+    const query = qs.toString();
+    return request<TenantDto[]>(`/api/tenants${query ? `?${query}` : ""}`);
   },
 
-  enrollTenant: (body: EnrollTenantRequest) =>
-    request<TenantDto>("/api/tenants", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  updateTenantPlan: (tenantId: string, plan: SubscriptionPlan) =>
-    request<TenantDto>(`/api/tenants/${tenantId}/subscription`, {
+  setTenantActive: (tenantId: string, isActive: boolean) =>
+    request<TenantDto>(`/api/tenants/${tenantId}/status`, {
       method: "PATCH",
-      body: JSON.stringify({ plan }),
+      body: JSON.stringify({ isActive }),
     }),
 
   getCatalog: (tenantId: string, activeOnly = true) =>
     request<CatalogItemDto[]>(
-      `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly}`,
+      `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly ? "true" : "false"}`,
     ),
 
   addCatalogItem: (tenantId: string, body: UpsertCatalogItemRequest) =>
@@ -99,5 +108,17 @@ export const tokenFlowApi = {
     request<DailyWrapUpDto>(`/api/tenants/${tenantId}/wrapup`, {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+
+  enrollTenant: (body: EnrollTenantRequest) =>
+    request<TenantDto>("/api/tenants", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updatePlan: (tenantId: string, plan: SubscriptionPlan) =>
+    request<TenantDto>(`/api/tenants/${tenantId}/plan`, {
+      method: "PATCH",
+      body: JSON.stringify({ plan }),
     }),
 };
