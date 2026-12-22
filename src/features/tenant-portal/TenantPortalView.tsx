@@ -1,362 +1,342 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
+import { QrCodeCard } from "../../components/QrCodeCard";
+import { buildCustomerQrUrl } from "../../utils/qrUrl";
 import type {
+  CatalogItemDto,
   DailyWrapUpDto,
   TenantDto,
   TokenDto,
   TokenStatus,
 } from "../../types/api";
 
-interface Props {
+interface TenantPortalViewProps {
   tenant: TenantDto;
   tokens: TokenDto[];
+  catalog: CatalogItemDto[];
   wrapUp: DailyWrapUpDto | null;
   busy: boolean;
-  onUpdateStatus: (tokenId: string, status: TokenStatus) => Promise<void>;
-  onRunWrapUp: () => Promise<void>;
+  onUpdateStatus: (
+    tokenId: string,
+    status: TokenStatus,
+  ) => Promise<void> | void;
+  onRunWrapUp: () => Promise<void> | void;
+  onAddCatalogItem: (payload: {
+    name: string;
+    category?: string;
+    unitPriceMinor: number;
+    skuCode?: string;
+  }) => Promise<void> | void;
+  onToggleOpenStatus: (isActive: boolean) => Promise<void> | void;
 }
 
-const STATUS_BADGE: Record<string, string> = {
-  WAITING: "bg-amber-500/20 text-amber-300 border-amber-500/40",
-  CONFIRMED: "bg-sky-500/20 text-sky-300 border-sky-500/40",
-  IN_PREP: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
-  CALLED: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-  SERVING: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
-  DONE: "bg-slate-700/60 text-slate-300 border-slate-600",
-  CANCELLED: "bg-rose-500/20 text-rose-300 border-rose-500/40",
-};
+type TokenFilter = "active" | "done" | "all";
 
 export function TenantPortalView({
   tenant,
   tokens,
+  catalog,
   wrapUp,
   busy,
   onUpdateStatus,
   onRunWrapUp,
-}: Props) {
-  const isOrderQueue = tenant.mode === "order_queue";
-  const [filter, setFilter] = useState<"active" | "done" | "all">("active");
+  onAddCatalogItem,
+  onToggleOpenStatus,
+}: TenantPortalViewProps) {
+  const isOrderQueue = useMemo(() => {
+    const mode = String(tenant.mode ?? "").toLowerCase();
+    return mode === "order_queue" || mode === "orderqueue";
+  }, [tenant.mode]);
+
+  const [filter, setFilter] = useState<TokenFilter>("active");
+  const [showCounterQr, setShowCounterQr] = useState(false);
+  const [itemName, setItemName] = useState("");
+  const [itemCategory, setItemCategory] = useState("");
+  const [itemPriceRupees, setItemPriceRupees] = useState(
+    isOrderQueue ? "" : "0",
+  );
+
+  const qrValue = useMemo(
+    () => buildCustomerQrUrl(tenant.slug || tenant.id),
+    [tenant.slug, tenant.id],
+  );
+
+  const waitingCount = tokens.filter((t) => t.status === "WAITING").length;
+  const activeCount = tokens.filter(
+    (t) => t.status === "CALLED" || t.status === "SERVING",
+  ).length;
+  const doneCount = tokens.filter(
+    (t) => t.status === "DONE" || t.status === "CANCELLED",
+  ).length;
 
   const filteredTokens = useMemo(() => {
-    if (filter === "all") return tokens;
     if (filter === "done") {
       return tokens.filter(
         (t) => t.status === "DONE" || t.status === "CANCELLED",
       );
     }
+    if (filter === "all") return tokens;
     return tokens.filter(
       (t) => t.status !== "DONE" && t.status !== "CANCELLED",
     );
   }, [tokens, filter]);
 
-  const counts = useMemo(() => {
-    const waiting = tokens.filter((t) => t.status === "WAITING").length;
-    const active = tokens.filter(
-      (t) => t.status !== "DONE" && t.status !== "CANCELLED",
-    ).length;
-    const done = tokens.filter((t) => t.status === "DONE").length;
-    return { waiting, active, done };
-  }, [tokens]);
+  const handleAddItem = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!itemName.trim()) return;
+    const priceMinor = Math.max(
+      0,
+      Math.round(Number(itemPriceRupees || 0) * 100),
+    );
+
+    await onAddCatalogItem({
+      name: itemName.trim(),
+      category: itemCategory.trim() || undefined,
+      unitPriceMinor: priceMinor,
+    });
+
+    setItemName("");
+    setItemCategory("");
+    setItemPriceRupees(isOrderQueue ? "" : "0");
+  };
 
   return (
-    <div className="space-y-5">
-      {/* Header + Wrap-Up Action */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-black text-white">{tenant.name}</h1>
-            <span
-              className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                isOrderQueue
-                  ? "bg-emerald-500/20 text-emerald-300"
-                  : "bg-sky-500/20 text-sky-300"
-              }`}
-            >
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-xl font-semibold text-white">{tenant.name}</h2>
+            <span className="rounded-full bg-sky-500/20 px-3 py-0.5 text-xs font-medium text-sky-300">
               {isOrderQueue ? "Order Queue" : "Token Queue"}
             </span>
           </div>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-sm text-slate-400">
             Handoff / Desk:{" "}
-            <span className="font-semibold text-slate-200">
-              {tenant.handoffTarget ||
-                (isOrderQueue ? "Counter / Kitchen" : "Reception Desk")}
-            </span>
-            {" • "}
-            {counts.waiting} waiting • {counts.active} active • {counts.done}{" "}
-            done
+            <strong className="text-slate-200">
+              {tenant.handoffTarget ?? "Reception Desk"}
+            </strong>{" "}
+            · {waitingCount} waiting · {activeCount} active · {doneCount} done
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void onRunWrapUp()}
-          className="rounded-xl border border-emerald-400/50 bg-emerald-500 px-4 py-2 text-xs font-black text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-        >
-          {busy ? "Wrapping..." : "Run Daily Wrap-Up"}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onToggleOpenStatus(!tenant.isActive)}
+            className={`rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-50 ${
+              tenant.isActive
+                ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                : "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+            }`}
+          >
+            {tenant.isActive
+              ? "● Open (Click to Close)"
+              : "● Closed (Click to Open)"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCounterQr((v) => !v)}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800"
+          >
+            {showCounterQr ? "Hide Counter QR" : "Counter QR"}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onRunWrapUp()}
+            className="rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          >
+            Run Daily Wrap-Up
+          </button>
+        </div>
       </div>
 
-      {/* Daily Wrap-Up Summary Card */}
-      {wrapUp && (
-        <div className="grid gap-3 sm:grid-cols-4">
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              {isOrderQueue ? "Total Orders" : "Total Patients"}
-            </p>
-            <p className="mt-1 text-2xl font-black text-white">
-              {wrapUp.totalTokens}
-            </p>
-          </div>
-          <div className="rounded-2xl border border-emerald-500/30 bg-slate-900 p-4">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-              Completed
-            </p>
-            <p className="mt-1 text-2xl font-black text-emerald-300">
-              {wrapUp.completedTokens}
-            </p>
-          </div>
-          <div className="rounded-2xl border border-rose-500/30 bg-slate-900 p-4">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
-              Cancelled
-            </p>
-            <p className="mt-1 text-2xl font-black text-rose-300">
-              {wrapUp.cancelledTokens}
-            </p>
-          </div>
-          {isOrderQueue ? (
-            <div className="rounded-2xl border border-amber-500/30 bg-slate-900 p-4">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
-                Total Amount
-              </p>
-              <p className="mt-1 text-2xl font-black text-amber-300">
-                ₹{(wrapUp.totalAmountMinor / 100).toFixed(2)}
-              </p>
-            </div>
-          ) : (
-            <div className="rounded-2xl border border-sky-500/30 bg-slate-900 p-4">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
-                Pending / Other
-              </p>
-              <p className="mt-1 text-2xl font-black text-sky-300">
-                {Math.max(
-                  0,
-                  wrapUp.totalTokens -
-                    wrapUp.completedTokens -
-                    wrapUp.cancelledTokens,
-                )}
-              </p>
-            </div>
-          )}
+      {showCounterQr && (
+        <div className="flex justify-center rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+          <QrCodeCard
+            value={qrValue}
+            label={tenant.name}
+            subtitle="Print or download for counter check-in"
+            size={200}
+          />
         </div>
       )}
 
-      {/* Filter Tabs */}
-      <div className="flex flex-wrap gap-2">
-        {(["active", "done", "all"] as const).map((tab) => (
+      <form
+        onSubmit={handleAddItem}
+        className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-200">
+            {isOrderQueue
+              ? "Add Today's Menu / Item"
+              : "Add Visit Type / Service"}
+          </h3>
+          <span className="text-xs text-slate-400">
+            {catalog.length} item{catalog.length === 1 ? "" : "s"}
+          </span>
+        </div>
+
+        <div className="grid gap-2 md:grid-cols-5">
+          <input
+            type="text"
+            required
+            value={itemName}
+            onChange={(e) => setItemName(e.target.value)}
+            placeholder={
+              isOrderQueue
+                ? "e.g., Fresh Tomato (1kg) or Masala Dosa"
+                : "e.g., Follow-up, New Consultation, Report Check"
+            }
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 md:col-span-2"
+          />
+          <input
+            type="text"
+            value={itemCategory}
+            onChange={(e) => setItemCategory(e.target.value)}
+            placeholder={
+              isOrderQueue ? "Category (optional)" : "Type (optional)"
+            }
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          />
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            value={itemPriceRupees}
+            onChange={(e) => setItemPriceRupees(e.target.value)}
+            placeholder="Price (₹)"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          />
           <button
-            key={tab}
+            type="submit"
+            disabled={busy}
+            className="rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          >
+            + Add
+          </button>
+        </div>
+
+        {catalog.length > 0 && (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {catalog.map((item) => (
+              <span
+                key={item.id}
+                className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-300"
+              >
+                {item.name}
+                {item.unitPriceMinor > 0
+                  ? ` · ₹${(item.unitPriceMinor / 100).toFixed(2)}`
+                  : ""}
+              </span>
+            ))}
+          </div>
+        )}
+      </form>
+
+      <div className="flex gap-2">
+        {(
+          [
+            ["active", "Active"],
+            ["done", "Done"],
+            ["all", "All"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
             type="button"
-            onClick={() => setFilter(tab)}
-            className={`rounded-xl border px-3.5 py-1.5 text-xs font-bold capitalize transition ${
-              filter === tab
-                ? "border-emerald-400 bg-emerald-500 text-slate-950"
-                : "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+            onClick={() => setFilter(key)}
+            className={`rounded-lg px-3.5 py-1.5 text-sm font-medium ${
+              filter === key
+                ? "bg-emerald-500 text-slate-950"
+                : "bg-slate-800 text-slate-300 hover:bg-slate-700"
             }`}
           >
-            {tab}
+            {label}
           </button>
         ))}
       </div>
 
-      {/* Token / Order Queue List */}
       {filteredTokens.length === 0 ? (
         <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
           No {filter === "all" ? "" : filter} tokens right now.
         </div>
       ) : (
         <div className="space-y-3">
-          {filteredTokens.map((token) => {
-            const badgeStyle =
-              STATUS_BADGE[token.status] ??
-              "bg-slate-800 text-slate-200 border-slate-700";
-
-            return (
-              <div
-                key={token.id}
-                className="rounded-2xl border border-slate-800 bg-slate-900 p-4"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <span className="text-xl font-black text-white">
-                        {token.tokenCode}
-                      </span>
-                      <span
-                        className={`rounded-lg border px-2 py-0.5 text-[11px] font-bold ${badgeStyle}`}
-                      >
-                        {token.status}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-sm font-semibold text-slate-200">
-                      {token.customerName}
-                      {token.customerPhoneE164 && (
-                        <span className="ml-2 text-xs font-normal text-slate-400">
-                          {token.customerPhoneE164}
-                        </span>
-                      )}
-                    </p>
-                    {(() => {
-                      const note =
-                        token.metadata && typeof token.metadata === "object"
-                          ? (token.metadata as Record<string, unknown>).notes
-                          : undefined;
-                      return note ? (
-                        <p className="mt-0.5 text-xs text-slate-400">
-                          Note: {String(note)}
-                        </p>
-                      ) : null;
-                    })()}
-                  </div>
-
-                  {/* Action Buttons */}
-                  <div className="flex flex-wrap gap-2">
-                    {isOrderQueue ? (
-                      <>
-                        {token.status === "WAITING" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "IN_PREP")
-                            }
-                            className="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-400 disabled:opacity-50"
-                          >
-                            Confirm & Send to Prep
-                          </button>
-                        )}
-                        {(token.status === "WAITING" ||
-                          token.status === "IN_PREP") && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "CALLED")
-                            }
-                            className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                          >
-                            Ready / Call
-                          </button>
-                        )}
-                        {token.status === "CALLED" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "DONE")
-                            }
-                            className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
-                          >
-                            Handed Over (Done)
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        {token.status === "WAITING" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "CONFIRMED")
-                            }
-                            className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
-                          >
-                            Validate Arrival
-                          </button>
-                        )}
-                        {(token.status === "WAITING" ||
-                          token.status === "CONFIRMED") && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "CALLED")
-                            }
-                            className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                          >
-                            Call Number
-                          </button>
-                        )}
-                        {token.status === "CALLED" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "SERVING")
-                            }
-                            className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-                          >
-                            Start Consultation
-                          </button>
-                        )}
-                        {(token.status === "CALLED" ||
-                          token.status === "SERVING") && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateStatus(token.id, "DONE")
-                            }
-                            className="rounded-lg bg-slate-200 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-white disabled:opacity-50"
-                          >
-                            Mark Done
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {token.status !== "DONE" &&
-                      token.status !== "CANCELLED" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onUpdateStatus(token.id, "CANCELLED")
-                          }
-                          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-bold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                  </div>
+          {filteredTokens.map((token) => (
+            <div
+              key={token.id}
+              className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900 p-4"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-base font-bold text-emerald-400">
+                    {token.tokenCode}
+                  </span>
+                  <span className="rounded-md bg-slate-800 px-2 py-0.5 text-xs text-slate-200">
+                    {token.status}
+                  </span>
+                  <span className="text-sm font-medium text-white">
+                    {token.customerName}
+                  </span>
                 </div>
-
-                {/* Itemized Order Box (order_queue only) */}
-                {isOrderQueue && (token.items?.length ?? 0) > 0 && (
-                  <div className="mt-3 space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3">
-                    {(token.items ?? []).map((it, idx) => (
-                      <div
-                        key={`${it.itemName}-${idx}`}
-                        className="flex justify-between text-xs text-slate-200"
-                      >
-                        <span>
-                          {it.quantity}× {it.itemName}
-                        </span>
-                        <span className="font-semibold text-emerald-300">
-                          ₹
-                          {((it.unitPriceMinor * it.quantity) / 100).toFixed(2)}
-                        </span>
-                      </div>
-                    ))}
-                    <div className="flex justify-between border-t border-slate-800 pt-2 text-xs font-bold text-white">
-                      <span>Order Total</span>
-                      <span>₹{(token.totalMinor / 100).toFixed(2)}</span>
-                    </div>
-                  </div>
+                {token.items && token.items.length > 0 && (
+                  <p className="text-xs text-slate-400">
+                    {token.items
+                      .map((i) =>
+                        i.unitPriceMinor > 0
+                          ? `${i.itemName} × ${i.quantity} (₹${((i.unitPriceMinor * i.quantity) / 100).toFixed(2)})`
+                          : `${i.itemName} × ${i.quantity}`,
+                      )
+                      .join(", ")}
+                  </p>
                 )}
               </div>
-            );
-          })}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onUpdateStatus(token.id, "CALLED")}
+                  className="rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  Call
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onUpdateStatus(token.id, "SERVING")}
+                  className="rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30 disabled:opacity-50"
+                >
+                  Serving
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onUpdateStatus(token.id, "DONE")}
+                  className="rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-50"
+                >
+                  Done
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onUpdateStatus(token.id, "CANCELLED")}
+                  className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/30 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {wrapUp && (
+        <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4 text-sm text-emerald-200">
+          Wrap-up ({wrapUp.serviceDate}): {wrapUp.completedTokens} completed,{" "}
+          {wrapUp.cancelledTokens} cancelled, total ₹
+          {(wrapUp.totalAmountMinor / 100).toFixed(2)}.
         </div>
       )}
     </div>

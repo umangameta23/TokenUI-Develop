@@ -1,5 +1,5 @@
 import * as signalR from "@microsoft/signalr";
-import { API_BASE } from "../api/tokenFlowClient";
+import { API_BASE_URL } from "../api/tokenFlowClient";
 import type { TokenDto } from "../types/api";
 
 export function createTokenHubConnection(
@@ -8,7 +8,7 @@ export function createTokenHubConnection(
   onUpdated: (token: TokenDto) => void,
 ) {
   const connection = new signalR.HubConnectionBuilder()
-    .withUrl(`${API_BASE}/hubs/tokens`)
+    .withUrl(`${API_BASE_URL}/hubs/tokens`)
     .withAutomaticReconnect()
     .build();
 
