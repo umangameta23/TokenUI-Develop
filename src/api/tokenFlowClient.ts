@@ -1,141 +1,246 @@
 import type {
+  AuthSession,
   CatalogItemDto,
   CreateTokenRequest,
   DailyWrapUpDto,
   EnrollTenantRequest,
+  PaymentMethod,
+  StaffMemberDto,
   SubscriptionPlan,
   TenantDto,
   TokenDto,
-  UpdateTokenStatusRequest,
+  TokenStatus,
   UpsertCatalogItemRequest,
+  UpdateTokenStatusRequest,
+  ValidateTokenRequest,
+  WrapUpExportRow,
+  WrapUpRequest,
 } from "../types/api";
 
-export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL?.trim() || "http://localhost:5009"
-).replace(/\/+$/, "");
+const AUTH_STORAGE_KEY = "tokenflow_auth_session";
 
-// Keep if src/realtime/tokenHub.ts imports API_BASE
-export const API_BASE = API_BASE_URL;
-
-export interface ListTenantsParams {
-  includeInactive: boolean;
-  postalCode?: string;
-  city?: string;
-  mode?: string;
-  lat?: number;
-  lng?: number;
+function getBaseUrl(): string {
+  return (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
+function getStoredAuthToken(): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const session = JSON.parse(raw) as AuthSession;
+    if (!session.token) return null;
+    if (
+      session.expiresAt &&
+      new Date(session.expiresAt).getTime() <= Date.now()
+    ) {
+      return null;
+    }
+    return session.token;
+  } catch {
+    return null;
   }
-
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers,
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text().catch(() => "");
-    throw new Error(
-      errorText || `Request failed with status ${response.status}`,
-    );
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  return (await response.json()) as T;
 }
 
-export const tokenFlowApi = {
-  // Shared tenant list:
-  // - Super Admin (ops): { includeInactive: true }
-  // - Customer (QR/nearby): { includeInactive: false, lat, lng, postalCode }
-  listTenants(params: ListTenantsParams): Promise<TenantDto[]> {
+class TokenFlowApiClient {
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const baseUrl = getBaseUrl();
+    const token = getStoredAuthToken();
+
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Content-Type") && init?.body) {
+      headers.set("Content-Type", "application/json");
+    }
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+
+    const res = await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      throw new Error(errBody || `Request failed (${res.status}) for ${path}`);
+    }
+
+    if (res.status === 204) {
+      return undefined as T;
+    }
+
+    return (await res.json()) as T;
+  }
+
+  listTenants(params?: {
+    includeInactive?: boolean;
+    lat?: number;
+    lng?: number;
+    postalCode?: string;
+  }): Promise<TenantDto[]> {
     const qs = new URLSearchParams();
-    qs.set("includeInactive", String(params.includeInactive));
-    if (params.postalCode) qs.set("postalCode", params.postalCode);
-    if (params.city) qs.set("city", params.city);
-    if (params.mode) qs.set("mode", params.mode);
-    if (params.lat != null) qs.set("lat", String(params.lat));
-    if (params.lng != null) qs.set("lng", String(params.lng));
+    if (params?.includeInactive !== undefined) {
+      qs.set("includeInactive", String(params.includeInactive));
+    }
+    if (params?.lat !== undefined) qs.set("lat", String(params.lat));
+    if (params?.lng !== undefined) qs.set("lng", String(params.lng));
+    if (params?.postalCode) qs.set("postalCode", params.postalCode);
 
-    return request<TenantDto[]>(`/api/tenants?${qs.toString()}`);
-  },
+    const query = qs.toString();
+    return this.request<TenantDto[]>(`/api/tenants${query ? `?${query}` : ""}`);
+  }
 
-  setTenantActive: (tenantId: string, isActive: boolean) =>
-    request<TenantDto>(`/api/tenants/${tenantId}/status`, {
+  enrollTenant(payload: EnrollTenantRequest): Promise<TenantDto> {
+    return this.request<TenantDto>("/api/tenants", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  setTenantActive(tenantId: string, isActive: boolean): Promise<TenantDto> {
+    return this.request<TenantDto>(`/api/tenants/${tenantId}/active`, {
       method: "PATCH",
       body: JSON.stringify({ isActive }),
-    }),
+    });
+  }
 
-  getCatalog: (tenantId: string, activeOnly = true) =>
-    request<CatalogItemDto[]>(
-      `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly ? "true" : "false"}`,
-    ),
+  updatePlan(tenantId: string, plan: SubscriptionPlan): Promise<TenantDto> {
+    return this.request<TenantDto>(`/api/tenants/${tenantId}/plan`, {
+      method: "PATCH",
+      body: JSON.stringify({ plan }),
+    });
+  }
+
+  getCatalog(tenantId: string, activeOnly = false): Promise<CatalogItemDto[]> {
+    return this.request<CatalogItemDto[]>(
+      `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly}`,
+    );
+  }
 
   addCatalogItem(
     tenantId: string,
     payload: UpsertCatalogItemRequest,
   ): Promise<CatalogItemDto> {
-    return request<CatalogItemDto>(
-      `/api/tenants/${encodeURIComponent(tenantId)}/catalog`,
+    return this.request<CatalogItemDto>(`/api/tenants/${tenantId}/catalog`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getTokens(tenantId: string): Promise<TokenDto[]> {
+    return this.request<TokenDto[]>(`/api/tenants/${tenantId}/tokens`);
+  }
+
+  createToken(queueId: string, payload: CreateTokenRequest): Promise<TokenDto> {
+    return this.request<TokenDto>(`/api/queues/${queueId}/tokens`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateTokenStatus(
+    tenantId: string,
+    tokenId: string,
+    payload: UpdateTokenStatusRequest,
+  ): Promise<TokenDto> {
+    return this.request<TokenDto>(
+      `/api/tenants/${tenantId}/tokens/${tokenId}/status`,
       {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+        method: "PATCH",
         body: JSON.stringify(payload),
       },
     );
-  },
+  }
 
-  listQueueTokens: (queueId: string) =>
-    request<TokenDto[]>(`/api/queues/${queueId}/tokens`),
-
-  createToken: (queueId: string, body: CreateTokenRequest) =>
-    request<TokenDto>(`/api/queues/${queueId}/tokens`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  updateTokenStatus: (
+  setTokenPayment(
     tenantId: string,
     tokenId: string,
-    body: UpdateTokenStatusRequest,
-  ) =>
-    request<TokenDto>(`/api/tenants/${tenantId}/tokens/${tokenId}/status`, {
-      method: "PATCH",
-      body: JSON.stringify(body),
-    }),
-
-  getWrapUp: (tenantId: string, serviceDate: string) =>
-    request<DailyWrapUpDto>(
-      `/api/tenants/${tenantId}/wrapup?serviceDate=${encodeURIComponent(serviceDate)}`,
-    ),
-
-  upsertWrapUp: (tenantId: string, body: { serviceDate: string }) =>
-    request<DailyWrapUpDto>(`/api/tenants/${tenantId}/wrapup`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  enrollTenant: (body: EnrollTenantRequest) =>
-    request<TenantDto>("/api/tenants", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  updatePlan: (tenantId: string, plan: SubscriptionPlan) =>
-    request<TenantDto>(`/api/tenants/${tenantId}/plan`, {
-      method: "PATCH",
-      body: JSON.stringify({ plan }),
-    }),
-  getTokens(tenantId: string): Promise<TokenDto[]> {
-    return request<TokenDto[]>(
-      `/api/tenants/${encodeURIComponent(tenantId)}/tokens`,
+    isPaid: boolean,
+  ): Promise<TokenDto> {
+    return this.request<TokenDto>(
+      `/api/tenants/${tenantId}/tokens/${tokenId}/payment`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ isPaid }),
+      },
     );
-  },
-};
+  }
+
+  validateToken(
+    tenantId: string,
+    tokenId: string,
+    payload: ValidateTokenRequest,
+  ): Promise<TokenDto> {
+    return this.request<TokenDto>(
+      `/api/tenants/${tenantId}/tokens/${tokenId}/validate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  resetTokenSequence(tenantId: string, serviceDate: string): Promise<void> {
+    return this.request<void>(`/api/tenants/${tenantId}/tokens/reset`, {
+      method: "POST",
+      body: JSON.stringify({ serviceDate }),
+    });
+  }
+
+  async upsertWrapUp(
+    tenantId: string,
+    payload: WrapUpRequest,
+  ): Promise<DailyWrapUpDto> {
+    const res = await this.request<
+      | DailyWrapUpDto
+      | {
+          wrapUp?: DailyWrapUpDto;
+          WrapUp?: DailyWrapUpDto;
+          purgedCustomerData?: boolean;
+          PurgedCustomerData?: boolean;
+        }
+    >(`/api/tenants/${tenantId}/wrap-up`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+
+    const raw =
+      (res as { wrapUp?: DailyWrapUpDto; WrapUp?: DailyWrapUpDto }).wrapUp ??
+      (res as { wrapUp?: DailyWrapUpDto; WrapUp?: DailyWrapUpDto }).WrapUp ??
+      (res as DailyWrapUpDto);
+
+    const purged =
+      (res as { purgedCustomerData?: boolean; PurgedCustomerData?: boolean })
+        .purgedCustomerData ??
+      (res as { purgedCustomerData?: boolean; PurgedCustomerData?: boolean })
+        .PurgedCustomerData ??
+      raw.purgedCustomerData;
+
+    return {
+      ...raw,
+      purgedCustomerData: purged,
+    };
+  }
+
+  listStaff(tenantId: string): Promise<StaffMemberDto[]> {
+    return this.request<StaffMemberDto[]>(`/api/tenants/${tenantId}/staff`);
+  }
+
+  upsertStaff(
+    tenantId: string,
+    payload: {
+      name: string;
+      username: string;
+      password: string;
+      role: "FRONT_DESK" | "FULFILLMENT";
+      isActive?: boolean;
+    },
+  ): Promise<StaffMemberDto> {
+    return this.request<StaffMemberDto>(`/api/tenants/${tenantId}/staff`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+}
+
+export const tokenFlowApi = new TokenFlowApiClient();
+export type { PaymentMethod, TokenStatus, WrapUpExportRow, WrapUpRequest };

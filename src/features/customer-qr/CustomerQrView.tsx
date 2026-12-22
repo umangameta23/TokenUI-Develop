@@ -1,6 +1,5 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { QrCodeCard } from "../../components/QrCodeCard";
-import { buildCustomerQrUrl } from "../../utils/qrUrl";
+import { TokenSlipCard } from "../../components/TokenSlipCard";
 import type {
   CatalogItemDto,
   TenantDto,
@@ -13,12 +12,14 @@ interface CustomerQrViewProps {
   catalog: CatalogItemDto[];
   busy: boolean;
   lastToken: TokenDto | null;
+  customerTokens?: TokenDto[];
   onCreateToken: (payload: {
     customerName: string;
     customerPhoneE164?: string;
     metadata: Record<string, string>;
     items: TokenItemInput[];
   }) => Promise<void> | void;
+  onClearLastToken?: () => void;
 }
 
 export function CustomerQrView({
@@ -26,250 +27,299 @@ export function CustomerQrView({
   catalog,
   busy,
   lastToken,
+  customerTokens,
   onCreateToken,
+  onClearLastToken,
 }: CustomerQrViewProps) {
   const isOrderQueue = useMemo(() => {
     const mode = String(tenant.mode ?? "").toLowerCase();
     return mode === "order_queue" || mode === "orderqueue";
   }, [tenant.mode]);
 
-  const copy = useMemo(
-    () =>
-      isOrderQueue
-        ? {
-            badge: "Order Queue",
-            nameLabel: "Customer Name *",
-            namePlaceholder: "Enter your name",
-            phoneLabel: "Mobile Number (optional)",
-            noteLabel: "Order Note / Preference (optional)",
-            notePlaceholder: "e.g., Less spicy, no onions, parcel",
-            bannerTitle: "ORDER / TOKEN CHECK-IN",
-            bannerBody:
-              "Generate your order token now. Your order will be prepared in queue and your token number will appear on the display board.",
-            cta: "Generate Order Token",
-          }
-        : {
-            badge: "Token Queue",
-            nameLabel: "Visitor Name *",
-            namePlaceholder: "Enter your name",
-            phoneLabel: "Mobile Number (optional)",
-            noteLabel: "Reason / Note (optional)",
-            notePlaceholder: "e.g., Follow-up, new consultation, report check",
-            bannerTitle: "TOKEN CHECK-IN",
-            bannerBody:
-              "Select your visit type or service if listed, generate your token, and watch the display board for your turn.",
-            cta: "Generate Token",
-          },
-    [isOrderQueue],
-  );
-
   const [customerName, setCustomerName] = useState("");
-  const [phone, setPhone] = useState("");
-  const [note, setNote] = useState("");
-  const [quantities, setQuantities] = useState<Record<string, number>>({});
-  const [showQrModal, setShowQrModal] = useState(false);
-
-  const qrValue = useMemo(
-    () => buildCustomerQrUrl(tenant.slug || tenant.id),
-    [tenant.slug, tenant.id],
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [orderType, setOrderType] = useState(
+    isOrderQueue ? "Dine-in" : "Walk-in",
   );
+  const [generalNotes, setGeneralNotes] = useState("");
+  const [quantities, setQuantities] = useState<Record<string, number>>({});
+  const [itemNotes, setItemNotes] = useState<Record<string, string>>({});
 
   const activeCatalog = useMemo(
-    () => catalog.filter((item) => item.isActive),
+    () => catalog.filter((c) => c.isActive),
     [catalog],
   );
 
-  const selectedItems: TokenItemInput[] = useMemo(() => {
-    if (activeCatalog.length === 0) return [];
-    return activeCatalog.flatMap((item) => {
-      const qty = quantities[item.id] ?? 0;
-      if (qty <= 0) return [];
-      return [
-        {
-          skuCode: item.skuCode ?? undefined,
-          itemName: item.name,
-          quantity: qty,
-          unitPriceMinor: item.unitPriceMinor,
-        },
-      ];
+  const visibleSlips = useMemo(() => {
+    const list =
+      customerTokens && customerTokens.length > 0
+        ? customerTokens
+        : lastToken
+          ? [lastToken]
+          : [];
+    return list.filter((t) => t.status !== "DONE" && t.status !== "CANCELLED");
+  }, [customerTokens, lastToken]);
+
+  const selectedItems = useMemo<TokenItemInput[]>(() => {
+    return activeCatalog
+      .filter((item) => (quantities[item.id] ?? 0) > 0)
+      .map((item) => ({
+        catalogItemId: item.id,
+        itemName: item.name,
+        quantity: quantities[item.id],
+        unitPriceMinor: item.unitPriceMinor,
+        notes: itemNotes[item.id]?.trim() || undefined,
+      }));
+  }, [activeCatalog, quantities, itemNotes]);
+
+  const cartTotalMinor = useMemo(
+    () =>
+      selectedItems.reduce(
+        (sum, i) => sum + i.unitPriceMinor * Math.max(1, i.quantity),
+        0,
+      ),
+    [selectedItems],
+  );
+
+  const updateQty = (itemId: string, delta: number) => {
+    setQuantities((prev) => {
+      const next = Math.max(0, (prev[itemId] ?? 0) + delta);
+      return { ...prev, [itemId]: next };
     });
-  }, [activeCatalog, quantities]);
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!customerName.trim()) return;
+    if (!customerName.trim() || !tenant.isActive) return;
+
+    const metadata: Record<string, string> = {
+      type: orderType,
+    };
+    if (generalNotes.trim()) {
+      metadata.notes = generalNotes.trim();
+    }
 
     await onCreateToken({
       customerName: customerName.trim(),
-      customerPhoneE164: phone.trim() || undefined,
-      metadata: note.trim() ? { notes: note.trim() } : {},
+      customerPhoneE164: customerPhone.trim() || undefined,
+      metadata,
       items: selectedItems,
     });
 
-    setNote("");
     setQuantities({});
+    setItemNotes({});
+    setGeneralNotes("");
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-5">
-        <div className="flex items-center gap-3.5">
-          <QrCodeCard value={qrValue} label={tenant.name} size={56} compact />
+    <div className="mx-auto max-w-5xl space-y-5">
+      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-xl font-semibold text-white">{tenant.name}</h2>
-            <p className="text-sm text-slate-400">
-              {[tenant.city, tenant.postalCode].filter(Boolean).join(" · ") ||
-                tenant.slug}
+            <p className="mt-0.5 text-xs text-slate-400">
+              {tenant.handoffTarget ?? "Counter / Reception"}
+              {tenant.city ? ` · ${tenant.city}` : ""}
             </p>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowQrModal((v) => !v)}
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          <span
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${
+              tenant.isActive
+                ? "bg-emerald-500/20 text-emerald-300"
+                : "bg-rose-500/20 text-rose-300"
+            }`}
           >
-            {showQrModal ? "Hide QR" : "Show QR"}
-          </button>
-          <span className="rounded-full bg-sky-500/20 px-3 py-1 text-xs font-medium text-sky-300">
-            {copy.badge}
+            {tenant.isActive ? "Open" : "Closed"}
           </span>
         </div>
       </div>
 
-      {showQrModal && (
-        <div className="flex justify-center rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-          <QrCodeCard
-            value={qrValue}
-            label={tenant.name}
-            subtitle="Scan at counter to open check-in"
-            size={180}
-          />
+      {visibleSlips.length > 0 && (
+        <div className="space-y-3 rounded-2xl border border-emerald-500/40 bg-emerald-950/20 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-emerald-300">
+                Active Tokens ({visibleSlips.length})
+              </h3>
+              <p className="text-xs text-slate-400">
+                Show these digital slips at{" "}
+                <strong className="text-slate-200">
+                  {tenant.handoffTarget ?? "the counter"}
+                </strong>
+                . They stay here until marked Done.
+              </p>
+            </div>
+            {onClearLastToken && (
+              <button
+                type="button"
+                onClick={onClearLastToken}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                Clear Slips
+              </button>
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {visibleSlips.map((slip) => (
+              <TokenSlipCard
+                key={slip.id}
+                tenantName={tenant.name}
+                handoffLabel={tenant.handoffTarget}
+                token={slip}
+              />
+            ))}
+          </div>
         </div>
       )}
 
-      <form
-        onSubmit={handleSubmit}
-        className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5"
-      >
-        <div className="grid gap-4 md:grid-cols-2">
-          <label className="space-y-1.5 text-sm">
-            <span className="text-slate-300">{copy.nameLabel}</span>
+      {!tenant.isActive ? (
+        <div className="mx-auto max-w-2xl rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 text-center text-sm text-rose-200">
+          This store is currently closed and not accepting new tokens.
+        </div>
+      ) : (
+        <form
+          onSubmit={handleSubmit}
+          className="mx-auto w-full max-w-2xl space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5"
+        >
+          <h3 className="text-sm font-semibold text-slate-200">
+            {isOrderQueue ? "Place Your Order" : "Get Your Token"}
+          </h3>
+
+          <div className="grid gap-3 sm:grid-cols-2">
             <input
               type="text"
               required
               value={customerName}
               onChange={(e) => setCustomerName(e.target.value)}
-              placeholder={copy.namePlaceholder}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-slate-100"
+              placeholder="Your Name *"
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100"
             />
-          </label>
-
-          <label className="space-y-1.5 text-sm">
-            <span className="text-slate-300">{copy.phoneLabel}</span>
             <input
               type="tel"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="+91XXXXXXXXXX"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-slate-100"
+              value={customerPhone}
+              onChange={(e) => setCustomerPhone(e.target.value)}
+              placeholder="Phone / WhatsApp (optional)"
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100"
             />
-          </label>
-        </div>
-
-        <label className="block space-y-1.5 text-sm">
-          <span className="text-slate-300">{copy.noteLabel}</span>
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder={copy.notePlaceholder}
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-slate-100"
-          />
-        </label>
-
-        {activeCatalog.length > 0 && (
-          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
-            <p className="text-xs font-semibold tracking-wide text-amber-300 uppercase">
-              {isOrderQueue
-                ? "Menu / Today's Items"
-                : "Select Visit Type / Service"}
-            </p>
-            <div className="divide-y divide-slate-800">
-              {activeCatalog.map((item) => {
-                const qty = quantities[item.id] ?? 0;
-                return (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-3 py-2.5"
-                  >
-                    <div>
-                      <p className="text-sm font-medium text-slate-100">
-                        {item.name}
-                      </p>
-                      <p className="text-xs text-slate-400">
-                        {item.unitPriceMinor > 0
-                          ? `₹${(item.unitPriceMinor / 100).toFixed(2)}`
-                          : "Check-in option"}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setQuantities((prev) => ({
-                            ...prev,
-                            [item.id]: Math.max(0, (prev[item.id] ?? 0) - 1),
-                          }))
-                        }
-                        className="h-8 w-8 rounded-lg bg-slate-800 text-slate-200"
-                      >
-                        -
-                      </button>
-                      <span className="w-6 text-center text-sm">{qty}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setQuantities((prev) => ({
-                            ...prev,
-                            [item.id]: (prev[item.id] ?? 0) + 1,
-                          }))
-                        }
-                        className="h-8 w-8 rounded-lg bg-slate-800 text-slate-200"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
           </div>
-        )}
 
-        <div className="rounded-xl border border-sky-500/30 bg-sky-950/30 p-4">
-          <p className="text-xs font-semibold tracking-wide text-sky-300 uppercase">
-            {copy.bannerTitle}
-          </p>
-          <p className="mt-1 text-sm text-slate-300">{copy.bannerBody}</p>
-        </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <select
+              value={orderType}
+              onChange={(e) => setOrderType(e.target.value)}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100"
+            >
+              {isOrderQueue ? (
+                <>
+                  <option value="Dine-in">Dine-in</option>
+                  <option value="Takeaway">Takeaway / Parcel</option>
+                </>
+              ) : (
+                <>
+                  <option value="Walk-in">Walk-in</option>
+                  <option value="Follow-up">Follow-up</option>
+                  <option value="Report Check">Report Check</option>
+                </>
+              )}
+            </select>
+            <input
+              type="text"
+              value={generalNotes}
+              onChange={(e) => setGeneralNotes(e.target.value)}
+              placeholder="Special notes (optional)"
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100"
+            />
+          </div>
 
-        <button
-          type="submit"
-          disabled={busy || !tenant.isActive}
-          className="w-full rounded-xl bg-emerald-500 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-        >
-          {busy ? "Generating..." : copy.cta}
-        </button>
-      </form>
+          {activeCatalog.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>
+                  {isOrderQueue ? "Select Menu Items" : "Select Service"}
+                </span>
+                {cartTotalMinor > 0 && (
+                  <span className="font-semibold text-emerald-400">
+                    Total: ₹{(cartTotalMinor / 100).toFixed(2)}
+                  </span>
+                )}
+              </div>
 
-      {lastToken && (
-        <div className="rounded-2xl border border-emerald-500/40 bg-emerald-950/30 p-4 text-sm text-emerald-200">
-          Token issued:{" "}
-          <strong className="font-mono">{lastToken.tokenCode}</strong> (
-          {lastToken.status})
-        </div>
+              <div className="space-y-2">
+                {activeCatalog.map((item) => {
+                  const qty = quantities[item.id] ?? 0;
+                  return (
+                    <div
+                      key={item.id}
+                      className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-medium text-white">
+                            {item.name}
+                          </p>
+                          <p className="text-xs text-slate-400">
+                            {item.unitPriceMinor > 0
+                              ? `₹${(item.unitPriceMinor / 100).toFixed(2)}`
+                              : "Standard"}
+                            {item.category ? ` · ${item.category}` : ""}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateQty(item.id, -1)}
+                            className="h-8 w-8 rounded-lg bg-slate-800 text-sm font-bold text-slate-200 hover:bg-slate-700"
+                          >
+                            −
+                          </button>
+                          <span className="w-6 text-center text-sm font-semibold text-white">
+                            {qty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateQty(item.id, 1)}
+                            className="h-8 w-8 rounded-lg bg-emerald-500/20 text-sm font-bold text-emerald-300 hover:bg-emerald-500/30"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+
+                      {qty > 0 && isOrderQueue && (
+                        <input
+                          type="text"
+                          value={itemNotes[item.id] ?? ""}
+                          onChange={(e) =>
+                            setItemNotes((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Item note (e.g., less spicy, no onion)"
+                          className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          >
+            {busy
+              ? "Generating Token..."
+              : isOrderQueue && cartTotalMinor > 0
+                ? `Generate Token · ₹${(cartTotalMinor / 100).toFixed(2)}`
+                : "Generate Token"}
+          </button>
+        </form>
       )}
     </div>
   );

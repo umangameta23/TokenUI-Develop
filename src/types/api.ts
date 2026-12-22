@@ -9,6 +9,35 @@ export type TokenStatus =
   | "DONE"
   | "CANCELLED";
 
+export type PaymentMethod = "CASH" | "UPI" | "CARD" | "OFFLINE";
+
+export type PortalRole =
+  | "SUPER_ADMIN"
+  | "TENANT_ADMIN"
+  | "FRONT_DESK"
+  | "FULFILLMENT";
+
+export interface AuthSession {
+  token: string;
+  role: PortalRole;
+  tenantId?: string | null;
+  displayName: string;
+  canExport: boolean;
+  expiresAt: string;
+}
+
+export interface StaffMemberDto {
+  id: string;
+  tenantId: string;
+  name: string;
+  username: string;
+  role: "FRONT_DESK" | "FULFILLMENT";
+  canExport: boolean;
+  isActive: boolean;
+}
+
+export type TenantStaffMember = StaffMemberDto;
+
 export interface TokenDto {
   id: string;
   tenantId: string;
@@ -16,6 +45,10 @@ export interface TokenDto {
   stationId?: string | null;
   tokenCode: string;
   status: TokenStatus | string;
+  isPaid?: boolean;
+  isValidated?: boolean;
+  validatedAt?: string | null;
+  paymentMethod?: PaymentMethod | string | null;
   customerName: string;
   customerPhoneE164?: string | null;
   metadata?: Record<string, unknown>;
@@ -25,11 +58,11 @@ export interface TokenDto {
   serviceDate: string;
   createdAt: string;
   slug?: string;
-  name: string;
-  mode: "order_queue" | "queue_only";
-  plan: string;
+  name?: string;
+  mode?: "order_queue" | "queue_only";
+  plan?: string;
   defaultQueueId?: string | null;
-  isActive: boolean;
+  isActive?: boolean;
 }
 
 export interface TenantDto {
@@ -44,6 +77,7 @@ export interface TenantDto {
   postalCode?: string | null;
   latitude?: number | null;
   longitude?: number | null;
+  canExport?: boolean;
   defaultQueueId?: string | null;
   isActive: boolean;
   createdAt: string;
@@ -60,6 +94,9 @@ export interface EnrollTenantRequest {
   postalCode?: string;
   latitude?: number;
   longitude?: number;
+  canExport?: boolean;
+  adminUsername?: string;
+  adminPassword?: string;
   defaultQueueName?: string;
   prefix?: string;
   whatsAppAddon?: boolean;
@@ -85,16 +122,15 @@ export interface UpsertCatalogItemRequest {
   sortOrder?: number;
 }
 
-export interface CreateTokenItemRequest {
-  catalogItemId?: string | null;
-  name: string;
-  quantity: number;
-  unitPriceMinor: number;
-}
-
 export interface UpdateTokenStatusRequest {
   status: TokenStatus;
   stationId?: string | null;
+}
+
+export interface ValidateTokenRequest {
+  isValidated: boolean;
+  markPaid?: boolean;
+  paymentMethod?: PaymentMethod;
 }
 
 export interface TokenItemInput {
@@ -102,6 +138,7 @@ export interface TokenItemInput {
   itemName: string;
   quantity: number;
   unitPriceMinor: number;
+  notes?: string | null;
 }
 
 export interface CreateTokenRequest {
@@ -114,6 +151,21 @@ export interface CreateTokenRequest {
   items: TokenItemInput[];
 }
 
+export interface WrapUpExportRow {
+  tokenCode: string;
+  status: string;
+  isPaid: boolean;
+  totalRupees: string;
+  serviceDate: string;
+}
+
+export interface WrapUpRequest {
+  serviceDate: string;
+  saveToHistory?: boolean;
+  purgeCustomerData?: boolean;
+  exportRows?: WrapUpExportRow[];
+}
+
 export interface DailyWrapUpDto {
   tenantId: string;
   serviceDate: string;
@@ -122,5 +174,12 @@ export interface DailyWrapUpDto {
   cancelledTokens: number;
   totalAmountMinor: number;
   isArchivedForTenant: boolean;
+  purgedCustomerData?: boolean;
   wrappedAt: string;
+}
+
+export interface ResetSequenceResponse {
+  tenantId: string;
+  serviceDate: string;
+  nextSequence: number;
 }
