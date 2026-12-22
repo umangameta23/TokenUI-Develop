@@ -10,16 +10,20 @@ import type {
   UpsertCatalogItemRequest,
 } from "../types/api";
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(
-  /\/$/,
-  "",
-);
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL?.trim() || "http://localhost:5009"
+).replace(/\/+$/, "");
+
+// Keep if src/realtime/tokenHub.ts imports API_BASE
+export const API_BASE = API_BASE_URL;
 
 export interface ListTenantsParams {
-  includeInactive?: boolean;
+  includeInactive: boolean;
+  postalCode?: string;
+  city?: string;
+  mode?: string;
   lat?: number;
   lng?: number;
-  postalCode?: string;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -51,16 +55,16 @@ export const tokenFlowApi = {
   // Shared tenant list:
   // - Super Admin (ops): { includeInactive: true }
   // - Customer (QR/nearby): { includeInactive: false, lat, lng, postalCode }
-  listTenants: (params: ListTenantsParams = {}) => {
+  listTenants(params: ListTenantsParams): Promise<TenantDto[]> {
     const qs = new URLSearchParams();
-    if (params.includeInactive) qs.set("includeInactive", "true");
-    if (params.lat !== undefined) qs.set("lat", String(params.lat));
-    if (params.lng !== undefined) qs.set("lng", String(params.lng));
-    if (params.postalCode?.trim())
-      qs.set("postalCode", params.postalCode.trim());
+    qs.set("includeInactive", String(params.includeInactive));
+    if (params.postalCode) qs.set("postalCode", params.postalCode);
+    if (params.city) qs.set("city", params.city);
+    if (params.mode) qs.set("mode", params.mode);
+    if (params.lat != null) qs.set("lat", String(params.lat));
+    if (params.lng != null) qs.set("lng", String(params.lng));
 
-    const query = qs.toString();
-    return request<TenantDto[]>(`/api/tenants${query ? `?${query}` : ""}`);
+    return request<TenantDto[]>(`/api/tenants?${qs.toString()}`);
   },
 
   setTenantActive: (tenantId: string, isActive: boolean) =>
@@ -74,11 +78,19 @@ export const tokenFlowApi = {
       `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly ? "true" : "false"}`,
     ),
 
-  addCatalogItem: (tenantId: string, body: UpsertCatalogItemRequest) =>
-    request<CatalogItemDto>(`/api/tenants/${tenantId}/catalog`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+  addCatalogItem(
+    tenantId: string,
+    payload: UpsertCatalogItemRequest,
+  ): Promise<CatalogItemDto> {
+    return request<CatalogItemDto>(
+      `/api/tenants/${encodeURIComponent(tenantId)}/catalog`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+  },
 
   listQueueTokens: (queueId: string) =>
     request<TokenDto[]>(`/api/queues/${queueId}/tokens`),
@@ -121,4 +133,9 @@ export const tokenFlowApi = {
       method: "PATCH",
       body: JSON.stringify({ plan }),
     }),
+  getTokens(tenantId: string): Promise<TokenDto[]> {
+    return request<TokenDto[]>(
+      `/api/tenants/${encodeURIComponent(tenantId)}/tokens`,
+    );
+  },
 };

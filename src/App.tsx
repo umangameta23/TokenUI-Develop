@@ -23,6 +23,12 @@ interface CustomerLocationFilter {
   postalCode?: string;
 }
 
+interface ToastState {
+  id: number;
+  message: string;
+  tone: "success" | "error";
+}
+
 function getInitialSurface(): Surface {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
@@ -30,6 +36,8 @@ function getInitialSurface(): Surface {
     return "customer";
   }
   if (view === "tv") return "tv";
+  if (view === "ops" || view === "admin") return "ops";
+  if (view === "vendor" || view === "portal") return "vendor";
 
   const saved = window.sessionStorage.getItem(
     "tokenflow_surface",
@@ -86,6 +94,29 @@ export function App() {
   const [lastToken, setLastToken] = useState<TokenDto | null>(null);
   const [wrapUp, setWrapUp] = useState<DailyWrapUpDto | null>(null);
   const [busy, setBusy] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [recentlyUpdatedTenantId, setRecentlyUpdatedTenantId] = useState<
+    string | null
+  >(null);
+
+  const showToast = useCallback(
+    (message: string, tone: "success" | "error" = "success") => {
+      const id = Date.now();
+      setToast({ id, message, tone });
+      window.setTimeout(() => {
+        setToast((curr) => (curr?.id === id ? null : curr));
+      }, 3500);
+    },
+    [],
+  );
+
+  const highlightTenant = useCallback((tenantId: string) => {
+    setRecentlyUpdatedTenantId(tenantId);
+    window.setTimeout(() => {
+      setRecentlyUpdatedTenantId((curr) => (curr === tenantId ? null : curr));
+    }, 2500);
+  }, []);
 
   const activeTenant = useMemo(() => {
     if (!tenants.length) return null;
@@ -100,26 +131,39 @@ export function App() {
     return tenants.find((t) => t.isActive) ?? tenants[0];
   }, [tenants, selectedTenantId]);
 
-  const navigateSurface = (next: Surface) => {
-    if (isCustomerQrLocked && next !== "customer") return;
-    setSurface(next);
-    window.sessionStorage.setItem("tokenflow_surface", next);
-  };
+  const navigateSurface = useCallback(
+    (next: Surface) => {
+      if (isCustomerQrLocked && next !== "customer") return;
+      setSurface(next);
+      window.sessionStorage.setItem("tokenflow_surface", next);
+    },
+    [isCustomerQrLocked],
+  );
 
-  // 1. Ops loader: fetches active + inactive tenants when includeInactiveInOps is true
+  const handleSelectTenant = useCallback((tenantId: string | null) => {
+    setSelectedTenantId(tenantId);
+    setLastToken(null);
+    setWrapUp(null);
+  }, []);
+
   const loadTenantsForOps = useCallback(async () => {
     setBusy(true);
+    setErrorMessage(null);
     try {
       const list = await tokenFlowApi.listTenants({
         includeInactive: includeInactiveInOps,
       });
       setTenants(list);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to load tenants.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
-  }, [includeInactiveInOps]);
+  }, [includeInactiveInOps, showToast]);
 
-  // 2. Customer loader: fetches active tenants only, optionally filtered by lat/lng/postalCode
   const loadTenantsForCustomer = useCallback(
     async (overrides?: CustomerLocationFilter) => {
       const merged: CustomerLocationFilter = {
@@ -134,6 +178,7 @@ export function App() {
       };
 
       setBusy(true);
+      setErrorMessage(null);
       try {
         const list = await tokenFlowApi.listTenants({
           includeInactive: false,
@@ -142,11 +187,21 @@ export function App() {
           postalCode: merged.postalCode,
         });
         setTenants(list);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Failed to load tenants.";
+        setErrorMessage(msg);
+        showToast(msg, "error");
       } finally {
         setBusy(false);
       }
     },
-    [customerLocation.lat, customerLocation.lng, customerLocation.postalCode],
+    [
+      customerLocation.lat,
+      customerLocation.lng,
+      customerLocation.postalCode,
+      showToast,
+    ],
   );
 
   useEffect(() => {
@@ -164,14 +219,13 @@ export function App() {
       return;
     }
 
-    const queueId = activeTenant.defaultQueueId ?? activeTenant.id;
     void Promise.all([
-      tokenFlowApi.getCatalog(activeTenant.id, true),
-      tokenFlowApi.listQueueTokens(queueId),
+      tokenFlowApi.getCatalog(activeTenant.id, false),
+      tokenFlowApi.getTokens(activeTenant.id),
     ])
-      .then(([catalogItems, queueTokens]) => {
+      .then(([catalogItems, tenantTokens]) => {
         setCatalog(catalogItems);
-        setTokens(queueTokens);
+        setTokens(tenantTokens);
       })
       .catch(() => {
         // Keep existing UI state on transient fetch failures
@@ -183,11 +237,24 @@ export function App() {
     isActive: boolean,
   ) => {
     setBusy(true);
+    setErrorMessage(null);
     try {
       const updated = await tokenFlowApi.setTenantActive(tenantId, isActive);
       setTenants((prev) =>
-        prev.map((t) => (t.id === updated.id ? updated : t)),
+        prev.map((t) =>
+          t.id === tenantId ? { ...t, ...updated, isActive } : t,
+        ),
       );
+      highlightTenant(tenantId);
+      showToast(
+        `Store status updated to ${isActive ? "Open" : "Closed"}.`,
+        "success",
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update store status.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -203,6 +270,7 @@ export function App() {
 
     const queueId = activeTenant.defaultQueueId ?? activeTenant.id;
     setBusy(true);
+    setErrorMessage(null);
     try {
       const created = await tokenFlowApi.createToken(queueId, {
         tenantId: activeTenant.id,
@@ -214,8 +282,17 @@ export function App() {
       });
 
       setLastToken(created);
-      const refreshed = await tokenFlowApi.listQueueTokens(queueId);
+      const refreshed = await tokenFlowApi.getTokens(activeTenant.id);
       setTokens(refreshed);
+      showToast(
+        `Token ${created.tokenCode ?? "created"} generated.`,
+        "success",
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to create token.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -228,6 +305,7 @@ export function App() {
     if (!activeTenant) return;
 
     setBusy(true);
+    setErrorMessage(null);
     try {
       const updated = await tokenFlowApi.updateTokenStatus(
         activeTenant.id,
@@ -238,6 +316,43 @@ export function App() {
       if (lastToken?.id === updated.id) {
         setLastToken(updated);
       }
+      showToast(`Token marked as ${status}.`, "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update token status.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddCatalogItem = async (payload: {
+    name: string;
+    category?: string;
+    unitPriceMinor: number;
+    skuCode?: string;
+  }) => {
+    if (!activeTenant) return;
+
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const created = await tokenFlowApi.addCatalogItem(activeTenant.id, {
+        name: payload.name,
+        category: payload.category,
+        unitPriceMinor: payload.unitPriceMinor,
+        skuCode: payload.skuCode,
+        isActive: true,
+        sortOrder: catalog.length + 1,
+      });
+      setCatalog((prev) => [...prev, created]);
+      showToast(`Added "${created.name}" to catalog.`, "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to add catalog item.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -245,10 +360,18 @@ export function App() {
 
   const handleEnrollTenant = async (payload: EnrollTenantRequest) => {
     setBusy(true);
+    setErrorMessage(null);
     try {
       const created = await tokenFlowApi.enrollTenant(payload);
       setTenants((prev) => [created, ...prev]);
-      setSelectedTenantId(created.id);
+      handleSelectTenant(created.id);
+      highlightTenant(created.id);
+      showToast(`Onboarded "${created.name}".`, "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to enroll tenant.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -256,11 +379,18 @@ export function App() {
 
   const handleUpdatePlan = async (tenantId: string, plan: SubscriptionPlan) => {
     setBusy(true);
+    setErrorMessage(null);
     try {
       const updated = await tokenFlowApi.updatePlan(tenantId, plan);
       setTenants((prev) =>
-        prev.map((t) => (t.id === updated.id ? updated : t)),
+        prev.map((t) => (t.id === tenantId ? { ...t, ...updated, plan } : t)),
       );
+      highlightTenant(tenantId);
+      showToast(`Plan updated to ${plan}.`, "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update plan.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -270,12 +400,19 @@ export function App() {
     if (!activeTenant) return;
 
     setBusy(true);
+    setErrorMessage(null);
     try {
       const serviceDate = new Date().toISOString().slice(0, 10);
       const summary = await tokenFlowApi.upsertWrapUp(activeTenant.id, {
         serviceDate,
       });
       setWrapUp(summary);
+      showToast(`Daily wrap-up saved for ${serviceDate}.`, "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to run daily wrap-up.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
     } finally {
       setBusy(false);
     }
@@ -300,18 +437,18 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/80 px-6 py-4">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/80 px-6 py-4">
         <div>
           <h1 className="text-lg font-semibold text-emerald-400">TokenFlow</h1>
           <p className="text-xs text-slate-400">
-            {activeTenant
+            {activeTenant && (selectedTenantId || surface !== "customer")
               ? `${activeTenant.name} · ${activeTenant.mode}`
               : "Zero-login queue & order flow"}
           </p>
         </div>
 
         {!isCustomerQrLocked && (
-          <nav className="flex gap-2">
+          <nav className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => navigateSurface("customer")}
@@ -345,20 +482,35 @@ export function App() {
             >
               TV Board
             </button>
-            {surface === "ops" && (
-              <button
-                type="button"
-                onClick={() => navigateSurface("ops")}
-                className="rounded-lg bg-amber-500 px-3 py-1.5 text-sm font-medium text-slate-950"
-              >
-                Super Admin
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => navigateSurface("ops")}
+              className={`rounded-lg px-3 py-1.5 text-sm ${
+                surface === "ops"
+                  ? "bg-amber-500 font-medium text-slate-950"
+                  : "bg-slate-800 text-slate-300"
+              }`}
+            >
+              Super Admin
+            </button>
           </nav>
         )}
       </header>
 
       <main className="mx-auto max-w-6xl space-y-4 p-6">
+        {errorMessage && (
+          <div className="flex items-center justify-between rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-2.5 text-sm text-rose-200">
+            <span>{errorMessage}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="text-xs underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {surface === "customer" && !selectedTenantId && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
             <input
@@ -396,38 +548,121 @@ export function App() {
             activeTenant={activeTenant}
             busy={busy}
             includeInactive={includeInactiveInOps}
+            recentlyUpdatedTenantId={recentlyUpdatedTenantId}
             onToggleIncludeInactive={setIncludeInactiveInOps}
-            onSelectTenant={setSelectedTenantId}
+            onSelectTenant={handleSelectTenant}
             onEnrollTenant={handleEnrollTenant}
             onUpdatePlan={handleUpdatePlan}
             onToggleTenantActive={handleToggleTenantActive}
           />
+        ) : surface === "customer" && !selectedTenantId ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-white">
+                Available Nearby ({tenants.length})
+              </h2>
+              {customerLocation.lat != null && customerLocation.lng != null && (
+                <span className="text-xs text-emerald-300">
+                  Using GPS ({customerLocation.lat.toFixed(3)},{" "}
+                  {customerLocation.lng.toFixed(3)})
+                </span>
+              )}
+            </div>
+
+            {tenants.length === 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-300">
+                No open shops or clinics found for this location right now.
+              </div>
+            ) : (
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {tenants.map((t) => {
+                  const isOrder =
+                    String(t.mode ?? "").toLowerCase() === "order_queue" ||
+                    String(t.mode ?? "").toLowerCase() === "orderqueue";
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => handleSelectTenant(t.id)}
+                      className="flex flex-col items-start gap-2 rounded-2xl border border-slate-800 bg-slate-900 p-5 text-left transition-colors hover:border-emerald-500/60 hover:bg-slate-900/90"
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="font-semibold text-white">
+                          {t.name}
+                        </span>
+                        <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                          Open
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400">
+                        {[t.city, t.postalCode].filter(Boolean).join(" · ") ||
+                          t.slug}
+                      </p>
+                      <span className="mt-1 rounded-md bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
+                        {isOrder ? "Order Queue" : "Token Queue"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : !activeTenant ? (
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-300">
             No active tenants available right now. Open Super Admin to onboard
             or activate a tenant.
           </div>
         ) : surface === "customer" ? (
-          <CustomerQrView
-            tenant={activeTenant}
-            catalog={catalog}
-            busy={busy}
-            lastToken={lastToken}
-            onCreateToken={handleCreateTokenFromQr}
-          />
+          <div className="space-y-3">
+            {!isCustomerQrLocked && (
+              <button
+                type="button"
+                onClick={() => handleSelectTenant(null)}
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+              >
+                ← Back to nearby shops
+              </button>
+            )}
+            <CustomerQrView
+              tenant={activeTenant}
+              catalog={catalog}
+              busy={busy}
+              lastToken={lastToken}
+              onCreateToken={handleCreateTokenFromQr}
+            />
+          </div>
         ) : surface === "vendor" ? (
           <TenantPortalView
             tenant={activeTenant}
             tokens={tokens}
+            catalog={catalog}
             wrapUp={wrapUp}
             busy={busy}
             onUpdateStatus={handleUpdateTokenStatus}
             onRunWrapUp={handleRunWrapUp}
+            onAddCatalogItem={handleAddCatalogItem}
+            onToggleOpenStatus={(isActive) =>
+              handleToggleTenantActive(activeTenant.id, isActive)
+            }
           />
         ) : (
           <TvBoardView tenantName={activeTenant.name} tokens={tokens} />
         )}
       </main>
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed right-5 bottom-5 z-50 rounded-xl border px-4 py-3 text-sm font-medium shadow-xl transition-all ${
+            toast.tone === "success"
+              ? "border-emerald-500/50 bg-emerald-950/95 text-emerald-200"
+              : "border-rose-500/50 bg-rose-950/95 text-rose-200"
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
     </div>
   );
 }
