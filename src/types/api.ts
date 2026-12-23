@@ -15,6 +15,7 @@ export type PortalRole =
   | "SUPER_ADMIN"
   | "TENANT_ADMIN"
   | "FRONT_DESK"
+  | "COUNTER_OPERATOR"
   | "FULFILLMENT";
 
 export interface AuthSession {
@@ -23,7 +24,18 @@ export interface AuthSession {
   tenantId?: string | null;
   displayName: string;
   canExport: boolean;
+  assignedCounterIds?: string[];
   expiresAt: string;
+  mustChangePassword?: boolean;
+}
+
+export interface ServiceCounterDto {
+  id: string;
+  tenantId: string;
+  name: string;
+  code: string;
+  isActive: boolean;
+  sortOrder: number;
 }
 
 export interface StaffMemberDto {
@@ -31,9 +43,10 @@ export interface StaffMemberDto {
   tenantId: string;
   name: string;
   username: string;
-  role: "FRONT_DESK" | "FULFILLMENT";
+  role: "FRONT_DESK" | "COUNTER_OPERATOR" | "FULFILLMENT";
   canExport: boolean;
   isActive: boolean;
+  assignedCounterIds?: string[];
 }
 
 export type TenantStaffMember = StaffMemberDto;
@@ -42,6 +55,7 @@ export interface TokenDto {
   id: string;
   tenantId: string;
   queueId: string;
+  counterId?: string | null;
   stationId?: string | null;
   tokenCode: string;
   status: TokenStatus | string;
@@ -100,6 +114,8 @@ export interface EnrollTenantRequest {
   defaultQueueName?: string;
   prefix?: string;
   whatsAppAddon?: boolean;
+  adminEmail?: string;
+  adminMobile?: string;
 }
 
 export interface CatalogItemDto {
@@ -125,12 +141,14 @@ export interface UpsertCatalogItemRequest {
 export interface UpdateTokenStatusRequest {
   status: TokenStatus;
   stationId?: string | null;
+  counterId?: string | null;
 }
 
 export interface ValidateTokenRequest {
   isValidated: boolean;
   markPaid?: boolean;
   paymentMethod?: PaymentMethod;
+  counterId?: string | null;
 }
 
 export interface TokenItemInput {
@@ -144,6 +162,7 @@ export interface TokenItemInput {
 export interface CreateTokenRequest {
   tenantId: string;
   queueId: string;
+  counterId?: string | null;
   stationId?: string | null;
   customerName: string;
   customerPhoneE164?: string;

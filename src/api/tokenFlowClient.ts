@@ -5,6 +5,8 @@ import type {
   DailyWrapUpDto,
   EnrollTenantRequest,
   PaymentMethod,
+  PortalRole,
+  ServiceCounterDto,
   StaffMemberDto,
   SubscriptionPlan,
   TenantDto,
@@ -59,16 +61,66 @@ class TokenFlowApiClient {
       headers,
     });
 
+    const rawText = await res.text().catch(() => "");
+
     if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      throw new Error(errBody || `Request failed (${res.status}) for ${path}`);
+      let message = rawText || `Request failed (${res.status}) for ${path}`;
+      try {
+        const parsed = JSON.parse(rawText) as {
+          message?: string;
+          error?: string;
+        };
+        message = parsed.message || parsed.error || message;
+      } catch {
+        // Keep raw text
+      }
+      throw new Error(message);
     }
 
-    if (res.status === 204) {
+    if (res.status === 204 || !rawText) {
       return undefined as T;
     }
 
-    return (await res.json()) as T;
+    const contentType = res.headers.get("content-type") ?? "";
+    if (
+      !contentType.includes("application/json") &&
+      rawText.trimStart().startsWith("<")
+    ) {
+      throw new Error(
+        `Expected JSON from ${baseUrl || window.location.origin}${path}, but received HTML.`,
+      );
+    }
+
+    return JSON.parse(rawText) as T;
+  }
+
+  login(payload: {
+    role: PortalRole;
+    tenantId?: string | null;
+    username: string;
+    password: string;
+  }): Promise<AuthSession> {
+    return this.request<AuthSession>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        role: payload.role,
+        tenantId: payload.tenantId ?? null,
+        username: payload.username,
+        password: payload.password,
+      }),
+    });
+  }
+
+  registerSuperAdmin(payload: {
+    username: string;
+    displayName: string;
+    password: string;
+    bootstrapKey?: string;
+  }): Promise<AuthSession> {
+    return this.request<AuthSession>("/api/auth/register-super-admin", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   listTenants(params?: {
@@ -110,6 +162,57 @@ class TokenFlowApiClient {
     });
   }
 
+  listCounters(tenantId: string): Promise<ServiceCounterDto[]> {
+    return this.request<ServiceCounterDto[]>(
+      `/api/tenants/${tenantId}/counters`,
+    );
+  }
+
+  upsertCounter(
+    tenantId: string,
+    payload: {
+      name: string;
+      code: string;
+      isActive?: boolean;
+      sortOrder?: number;
+    },
+  ): Promise<ServiceCounterDto> {
+    return this.request<ServiceCounterDto>(
+      `/api/tenants/${tenantId}/counters`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  listStaff(tenantId: string): Promise<StaffMemberDto[]> {
+    return this.request<StaffMemberDto[]>(`/api/tenants/${tenantId}/staff`);
+  }
+
+  upsertStaff(
+    tenantId: string,
+    payload: {
+      name: string;
+      username: string;
+      password: string;
+      role: "FRONT_DESK" | "COUNTER_OPERATOR";
+      assignedCounterIds?: string[];
+      isActive?: boolean;
+    },
+  ): Promise<StaffMemberDto> {
+    return this.request<StaffMemberDto>(`/api/tenants/${tenantId}/staff`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteStaff(tenantId: string, staffId: string): Promise<void> {
+    return this.request<void>(`/api/tenants/${tenantId}/staff/${staffId}`, {
+      method: "DELETE",
+    });
+  }
+
   getCatalog(tenantId: string, activeOnly = false): Promise<CatalogItemDto[]> {
     return this.request<CatalogItemDto[]>(
       `/api/tenants/${tenantId}/catalog?activeOnly=${activeOnly}`,
@@ -126,8 +229,11 @@ class TokenFlowApiClient {
     });
   }
 
-  getTokens(tenantId: string): Promise<TokenDto[]> {
-    return this.request<TokenDto[]>(`/api/tenants/${tenantId}/tokens`);
+  getTokens(tenantId: string, scoped = false): Promise<TokenDto[]> {
+    const path = scoped
+      ? `/api/tenants/${tenantId}/tokens/scoped`
+      : `/api/tenants/${tenantId}/tokens`;
+    return this.request<TokenDto[]>(path);
   }
 
   createToken(queueId: string, payload: CreateTokenRequest): Promise<TokenDto> {
@@ -170,11 +276,22 @@ class TokenFlowApiClient {
     tokenId: string,
     payload: ValidateTokenRequest,
   ): Promise<TokenDto> {
+    const body: Record<string, unknown> = {
+      isValidated: payload.isValidated,
+      counterId: payload.counterId ?? null,
+    };
+    if (payload.markPaid !== undefined) {
+      body.markPaid = payload.markPaid;
+    }
+    if (payload.paymentMethod !== undefined) {
+      body.paymentMethod = payload.paymentMethod;
+    }
+
     return this.request<TokenDto>(
       `/api/tenants/${tenantId}/tokens/${tokenId}/validate`,
       {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       },
     );
   }
@@ -219,26 +336,6 @@ class TokenFlowApiClient {
       ...raw,
       purgedCustomerData: purged,
     };
-  }
-
-  listStaff(tenantId: string): Promise<StaffMemberDto[]> {
-    return this.request<StaffMemberDto[]>(`/api/tenants/${tenantId}/staff`);
-  }
-
-  upsertStaff(
-    tenantId: string,
-    payload: {
-      name: string;
-      username: string;
-      password: string;
-      role: "FRONT_DESK" | "FULFILLMENT";
-      isActive?: boolean;
-    },
-  ): Promise<StaffMemberDto> {
-    return this.request<StaffMemberDto>(`/api/tenants/${tenantId}/staff`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
   }
 }
 

@@ -5,6 +5,7 @@ import { CustomerQrView } from "./features/customer-qr/CustomerQrView";
 import { SuperAdminView } from "./features/super-admin/SuperAdminView";
 import { TenantPortalView } from "./features/tenant-portal/TenantPortalView";
 import { TvBoardView } from "./features/tv-board/TvBoardView";
+import { useTokenHub } from "./hooks/useTokenHub";
 import { formatPortalRole } from "./utils/roleLabels";
 import type {
   AuthSession,
@@ -172,6 +173,59 @@ export function App() {
     return tenants.find((t) => t.isActive) ?? tenants[0];
   }, [tenants, selectedTenantId, surface]);
 
+  const useScopedTokens =
+    Boolean(authSession) &&
+    authSession?.role !== "SUPER_ADMIN" &&
+    authSession?.role !== "TENANT_ADMIN";
+
+  const refreshActiveTenantTokens = useCallback(async () => {
+    if (!activeTenant) return;
+
+    const storageKey = `tokenflow_customer_tokens_${activeTenant.id}`;
+    const savedRaw = window.localStorage.getItem(storageKey);
+    let savedIds = new Set<string>();
+    if (savedRaw) {
+      try {
+        const savedList = JSON.parse(savedRaw) as TokenDto[];
+        savedIds = new Set(savedList.map((t) => t.id));
+      } catch {
+        savedIds = new Set<string>();
+      }
+    }
+
+    try {
+      const [tenantTokens, customerFeed] = await Promise.all([
+        tokenFlowApi.getTokens(activeTenant.id, useScopedTokens),
+        useScopedTokens
+          ? tokenFlowApi.getTokens(activeTenant.id, false)
+          : Promise.resolve<TokenDto[]>([]),
+      ]);
+
+      setTokens(tenantTokens);
+
+      const sourceForCustomer = useScopedTokens ? customerFeed : tenantTokens;
+      const liveCustomerTokens = sourceForCustomer.filter(
+        (t) => savedIds.has(t.id) && t.status !== "CANCELLED",
+      );
+      setCustomerTokens(liveCustomerTokens);
+      setLastToken(liveCustomerTokens[0] ?? null);
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify(liveCustomerTokens),
+      );
+    } catch {
+      // Keep current list on transient failures
+    }
+  }, [activeTenant, useScopedTokens]);
+
+  useTokenHub({
+    tenantId: activeTenant?.id,
+    onRefresh: () => {
+      void refreshActiveTenantTokens();
+    },
+    pollIntervalMs: 8000,
+  });
+
   const hasAccessToSurface = useCallback(
     (target: Surface, session: AuthSession | null) => {
       if (target === "customer" || target === "tv") return true;
@@ -182,6 +236,7 @@ export function App() {
           session.role === "SUPER_ADMIN" ||
           session.role === "TENANT_ADMIN" ||
           session.role === "FRONT_DESK" ||
+          session.role === "COUNTER_OPERATOR" ||
           session.role === "FULFILLMENT"
         );
       }
@@ -352,9 +407,7 @@ export function App() {
     if (savedRaw) {
       try {
         savedList = JSON.parse(savedRaw) as TokenDto[];
-        const openSaved = savedList.filter(
-          (t) => t.status !== "DONE" && t.status !== "CANCELLED",
-        );
+        const openSaved = savedList.filter((t) => t.status !== "CANCELLED");
         setCustomerTokens(openSaved);
         setLastToken(openSaved[0] ?? null);
       } catch {
@@ -368,18 +421,19 @@ export function App() {
 
     void Promise.all([
       tokenFlowApi.getCatalog(activeTenant.id, false),
-      tokenFlowApi.getTokens(activeTenant.id),
+      tokenFlowApi.getTokens(activeTenant.id, useScopedTokens),
+      useScopedTokens
+        ? tokenFlowApi.getTokens(activeTenant.id, false)
+        : Promise.resolve<TokenDto[]>([]),
     ])
-      .then(([catalogItems, tenantTokens]) => {
+      .then(([catalogItems, tenantTokens, customerFeed]) => {
         setCatalog(catalogItems);
         setTokens(tenantTokens);
 
         const savedIds = new Set(savedList.map((t) => t.id));
-        const liveCustomerTokens = tenantTokens.filter(
-          (t) =>
-            savedIds.has(t.id) &&
-            t.status !== "DONE" &&
-            t.status !== "CANCELLED",
+        const sourceForCustomer = useScopedTokens ? customerFeed : tenantTokens;
+        const liveCustomerTokens = sourceForCustomer.filter(
+          (t) => savedIds.has(t.id) && t.status !== "CANCELLED",
         );
         setCustomerTokens(liveCustomerTokens);
         setLastToken(liveCustomerTokens[0] ?? null);
@@ -391,14 +445,12 @@ export function App() {
       .catch(() => {
         // Keep existing UI state on transient fetch failures
       });
-  }, [activeTenant]);
+  }, [activeTenant, useScopedTokens, authSession?.role, authSession?.tenantId]);
 
   const syncCustomerTokens = useCallback(
     (tenantId: string, updater: (prev: TokenDto[]) => TokenDto[]) => {
       setCustomerTokens((prev) => {
-        const next = updater(prev).filter(
-          (t) => t.status !== "DONE" && t.status !== "CANCELLED",
-        );
+        const next = updater(prev).filter((t) => t.status !== "CANCELLED");
         window.localStorage.setItem(
           `tokenflow_customer_tokens_${tenantId}`,
           JSON.stringify(next),
@@ -463,7 +515,10 @@ export function App() {
         created,
         ...prev.filter((t) => t.id !== created.id),
       ]);
-      const refreshed = await tokenFlowApi.getTokens(activeTenant.id);
+      const refreshed = await tokenFlowApi.getTokens(
+        activeTenant.id,
+        useScopedTokens,
+      );
       setTokens(refreshed);
       showToast(
         `Token ${created.tokenCode ?? "created"} generated.`,
@@ -482,6 +537,7 @@ export function App() {
   const handleUpdateTokenStatus = async (
     tokenId: string,
     status: TokenStatus,
+    counterId?: string | null,
   ) => {
     if (!activeTenant) return;
 
@@ -491,7 +547,7 @@ export function App() {
       const updated = await tokenFlowApi.updateTokenStatus(
         activeTenant.id,
         tokenId,
-        { status },
+        { status, counterId: counterId ?? null },
       );
       setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       syncCustomerTokens(activeTenant.id, (prev) =>
@@ -543,6 +599,7 @@ export function App() {
       isValidated: boolean;
       markPaid?: boolean;
       paymentMethod?: PaymentMethod;
+      counterId?: string | null;
     },
   ) => {
     if (!activeTenant) return;
@@ -553,7 +610,12 @@ export function App() {
       const updated = await tokenFlowApi.validateToken(
         activeTenant.id,
         tokenId,
-        payload,
+        {
+          isValidated: payload.isValidated,
+          markPaid: payload.markPaid,
+          paymentMethod: payload.paymentMethod,
+          counterId: payload.counterId ?? null,
+        },
       );
       setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       syncCustomerTokens(activeTenant.id, (prev) =>
@@ -585,7 +647,10 @@ export function App() {
     try {
       const serviceDate = getLocalServiceDate();
       await tokenFlowApi.resetTokenSequence(activeTenant.id, serviceDate);
-      const refreshed = await tokenFlowApi.getTokens(activeTenant.id);
+      const refreshed = await tokenFlowApi.getTokens(
+        activeTenant.id,
+        useScopedTokens,
+      );
       setTokens(refreshed);
       handleClearLastToken();
       showToast("Token sequence reset to 001.", "success");
@@ -630,7 +695,9 @@ export function App() {
     }
   };
 
-  const handleEnrollTenant = async (payload: EnrollTenantRequest) => {
+  const handleEnrollTenant = async (
+    payload: EnrollTenantRequest,
+  ): Promise<TenantDto | undefined> => {
     setBusy(true);
     setErrorMessage(null);
     try {
@@ -639,11 +706,13 @@ export function App() {
       handleSelectTenant(created.id);
       highlightTenant(created.id);
       showToast(`Onboarded "${created.name}".`, "success");
+      return created;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to enroll tenant.";
       setErrorMessage(msg);
       showToast(msg, "error");
+      return undefined;
     } finally {
       setBusy(false);
     }
@@ -901,6 +970,7 @@ export function App() {
               onEnrollTenant={handleEnrollTenant}
               onUpdatePlan={handleUpdatePlan}
               onToggleTenantActive={handleToggleTenantActive}
+              authToken={authSession?.token}
             />
           ) : (
             <PortalLoginModal
@@ -916,6 +986,7 @@ export function App() {
             <TenantPortalView
               tenant={activeTenant}
               currentRole={authSession?.role ?? "TENANT_ADMIN"}
+              assignedCounterIds={authSession?.assignedCounterIds ?? []}
               tokens={tokens}
               catalog={catalog}
               wrapUp={wrapUp}

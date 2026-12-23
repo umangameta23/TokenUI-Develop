@@ -25,5 +25,16 @@ export default defineConfig({
   ],
   server: {
     port: 5173,
+    proxy: {
+      "/api": {
+        target: "http://localhost:5009",
+        changeOrigin: true,
+      },
+      "/hubs": {
+        target: "http://localhost:5009",
+        changeOrigin: true,
+        ws: true,
+      },
+    },
   },
 });
