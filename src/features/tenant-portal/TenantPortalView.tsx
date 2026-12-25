@@ -24,9 +24,18 @@ import type {
   TokenStatus,
 } from "../../types/api";
 
+interface ValidateTokenPayload {
+  isValidated: boolean;
+  markPaid?: boolean;
+  paymentMethod?: PaymentMethod;
+  counterId?: string | null;
+  assignedUserId?: string | null;
+}
+
 interface TenantPortalViewProps {
   tenant: TenantDto;
   currentRole?: PortalRole;
+  currentUserId?: string | null;
   assignedCounterIds?: string[];
   tokens: TokenDto[];
   catalog: CatalogItemDto[];
@@ -40,12 +49,7 @@ interface TenantPortalViewProps {
   onTogglePayment: (tokenId: string, isPaid: boolean) => Promise<void> | void;
   onValidateToken: (
     tokenId: string,
-    payload: {
-      isValidated: boolean;
-      markPaid?: boolean;
-      paymentMethod?: PaymentMethod;
-      counterId?: string | null;
-    },
+    payload: ValidateTokenPayload,
   ) => Promise<void> | void;
   onResetTokens: () => Promise<void> | void;
   onRunWrapUp: (options: {
@@ -83,18 +87,35 @@ interface TenantPortalViewProps {
 type TokenFilter = "active" | "done" | "all";
 type PortalTab = "reception" | "counters" | "staff";
 
+type StaffDisplayMember = StaffMemberDto & { name?: string };
+
 function normalizeRole(role?: PortalRole): PortalRole {
   return role === "FULFILLMENT" ? "COUNTER_OPERATOR" : (role ?? "TENANT_ADMIN");
+}
+
+function getStaffLabel(member: StaffDisplayMember): string {
+  return member.name || member.username;
 }
 
 function formatInrAmount(amountMinor: number): string {
   const rupees = amountMinor / 100;
   return Number.isInteger(rupees)
     ? `₹${rupees.toLocaleString("en-IN")}`
-    : `₹${rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    : `₹${rupees.toLocaleString("en-IN", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}`;
+}
+
+function formatAssignedAt(iso?: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 export function TenantPortalView({
+  currentUserId = null,
   tenant,
   currentRole = "TENANT_ADMIN",
   assignedCounterIds = [],
@@ -115,7 +136,9 @@ export function TenantPortalView({
   const role = normalizeRole(currentRole);
   const isOrderQueue = useMemo(() => isOrderMode(tenant.mode), [tenant.mode]);
   const isAdmin = role === "TENANT_ADMIN" || role === "SUPER_ADMIN";
+  const isReceptionist = role === "FRONT_DESK";
   const isCounterOperator = role === "COUNTER_OPERATOR";
+  const canAssignStaff = isAdmin || isReceptionist;
   const canExport = tenant.canExport ?? true;
 
   const [activeTab, setActiveTab] = useState<PortalTab>(
@@ -130,10 +153,14 @@ export function TenantPortalView({
   // Backend-persisted counters & staff
   const [counters, setCounters] = useState<ServiceCounterDto[]>([]);
   const [selectedCounterId, setSelectedCounterId] = useState<string>("");
+  const [selectedAssigneeByToken, setSelectedAssigneeByToken] = useState<
+    Record<string, string>
+  >({});
   const [counterName, setCounterName] = useState("");
   const [counterCode, setCounterCode] = useState("");
 
-  const [staffList, setStaffList] = useState<StaffMemberDto[]>([]);
+  const [staffList, setStaffList] = useState<StaffDisplayMember[]>([]);
+  const [staffLoadError, setStaffLoadError] = useState<string | null>(null);
   const [staffName, setStaffName] = useState("");
   const [staffUsername, setStaffUsername] = useState("");
   const [staffPassword, setStaffPassword] = useState("");
@@ -178,23 +205,38 @@ export function TenantPortalView({
       setCounters([]);
     }
 
-    if (isAdmin) {
-      try {
-        const staffRows = await tokenFlowApi.listStaff(tenant.id);
-        setStaffList(staffRows);
-      } catch {
-        setStaffList([]);
-      }
+    if (!canAssignStaff) {
+      setStaffList([]);
+      setStaffLoadError(null);
+      return;
     }
-  }, [assignedCounterIds, isAdmin, tenant.id]);
+
+    try {
+      const staffRows = await tokenFlowApi.listStaff(tenant.id);
+      setStaffList(staffRows as StaffDisplayMember[]);
+      setStaffLoadError(null);
+    } catch (err) {
+      setStaffList([]);
+      setStaffLoadError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load counter operators for assignment.",
+      );
+    }
+  }, [assignedCounterIds, canAssignStaff, tenant.id]);
 
   useEffect(() => {
     void loadCountersAndStaff();
   }, [loadCountersAndStaff]);
 
-  const qrValue = useMemo(
-    () => buildCustomerQrUrl(tenant.slug || tenant.id),
-    [tenant.slug, tenant.id],
+  const assignableStaff = useMemo(
+    () =>
+      staffList.filter(
+        (m) =>
+          m.isActive !== false &&
+          (m.role === "COUNTER_OPERATOR" || m.role === "FULFILLMENT"),
+      ),
+    [staffList],
   );
 
   const counterNameById = useMemo(() => {
@@ -202,6 +244,17 @@ export function TenantPortalView({
     for (const c of counters) map.set(c.id, c.name);
     return map;
   }, [counters]);
+
+  const staffNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of staffList) map.set(s.id, getStaffLabel(s));
+    return map;
+  }, [staffList]);
+
+  const qrValue = useMemo(
+    () => buildCustomerQrUrl(tenant.slug || tenant.id),
+    [tenant.slug, tenant.id],
+  );
 
   const resolvedCatalog = useMemo(
     () =>
@@ -233,29 +286,35 @@ export function TenantPortalView({
       t.status === "CALLED" ||
       t.status === "SERVING" ||
       t.status === "IN_PREP" ||
-      t.status === "CONFIRMED",
+      t.status === "CONFIRMED" ||
+      t.status === "VERIFIED",
   ).length;
   const doneCount = orderedTokens.filter(
     (t) => t.status === "DONE" || t.status === "CANCELLED",
   ).length;
 
   const filteredTokens = useMemo(() => {
-    const isCounterQueueView = activeTab === "counters" || isCounterOperator;
-
     const scoped = orderedTokens.filter((t) => {
-      // Rule: Counter operators and Service Counters never see unpaid tokens
-      if (isCounterQueueView && !t.isPaid) {
+      if (isCounterOperator) {
+        if (
+          t.assignedUserId &&
+          currentUserId &&
+          t.assignedUserId !== currentUserId
+        ) {
+          return false;
+        }
+        if (!t.isPaid) {
+          return false;
+        }
+        if (!t.assignedUserId && assignedCounterIds.length > 0 && t.counterId) {
+          return assignedCounterIds.includes(t.counterId);
+        }
+        return true;
+      }
+
+      if (activeTab === "counters" && !t.isPaid) {
         return false;
       }
-
-      if (
-        isCounterQueueView &&
-        isCounterOperator &&
-        assignedCounterIds.length > 0
-      ) {
-        return !t.counterId || assignedCounterIds.includes(t.counterId);
-      }
-
       return true;
     });
 
@@ -268,7 +327,14 @@ export function TenantPortalView({
     return scoped.filter(
       (t) => t.status !== "DONE" && t.status !== "CANCELLED",
     );
-  }, [activeTab, assignedCounterIds, filter, isCounterOperator, orderedTokens]);
+  }, [
+    activeTab,
+    assignedCounterIds,
+    currentUserId,
+    filter,
+    isCounterOperator,
+    orderedTokens,
+  ]);
 
   const handleSaveCounter = async (e: FormEvent) => {
     e.preventDefault();
@@ -324,7 +390,7 @@ export function TenantPortalView({
       await loadCountersAndStaff();
       setStaffFeedback({
         tone: "ok",
-        text: "Staff login & counter assignments saved to PostgreSQL.",
+        text: "Staff login & counter assignments saved.",
       });
     } catch (err) {
       setStaffFeedback({
@@ -498,10 +564,9 @@ export function TenantPortalView({
         </div>
       </div>
 
-      {/* Generic Dashboard Tabs: Tenant Admin sees Reception + Service Counters + Staff */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
         <div className="flex flex-wrap gap-2">
-          {(isAdmin || role === "FRONT_DESK") && (
+          {canAssignStaff && (
             <button
               type="button"
               onClick={() => setActiveTab("reception")}
@@ -616,10 +681,9 @@ export function TenantPortalView({
             </p>
           )}
 
-          {/* Configure Generic Service Counters */}
           <div className="space-y-3">
             <h3 className="text-sm font-semibold text-white">
-              Service Counters (e.g., Kitchen Counter 1, Doctor Room 1, Desk A)
+              Service Counters / Departments
             </h3>
             <form
               onSubmit={handleSaveCounter}
@@ -630,7 +694,7 @@ export function TenantPortalView({
                 required
                 value={counterName}
                 onChange={(e) => setCounterName(e.target.value)}
-                placeholder="Counter Name"
+                placeholder="Counter / Dept Name"
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
               />
               <input
@@ -660,10 +724,9 @@ export function TenantPortalView({
             </div>
           </div>
 
-          {/* DB-Backed Staff Accounts & Counter Assignments */}
           <div className="space-y-3 border-t border-slate-800 pt-4">
             <h3 className="text-sm font-semibold text-white">
-              Staff Logins (Receptionist &amp; Counter Operator)
+              Staff Logins (Receptionist &amp; Counter / Doctor / Kitchen)
             </h3>
             <form
               onSubmit={handleSaveStaff}
@@ -747,7 +810,8 @@ export function TenantPortalView({
                   key={m.id}
                   className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200"
                 >
-                  <strong className="text-white">{m.name}</strong> · {m.role} ·{" "}
+                  <strong className="text-white">{getStaffLabel(m)}</strong> ·{" "}
+                  {m.role} ·{" "}
                   <span className="text-emerald-400">@{m.username}</span>
                   {m.assignedCounterIds && m.assignedCounterIds.length > 0 && (
                     <span className="ml-2 text-slate-400">
@@ -919,6 +983,18 @@ export function TenantPortalView({
                   ? "Verified"
                   : "Pending";
                 const paymentStatus = token.isPaid ? "Paid" : "Pending";
+                const assigneeId =
+                  selectedAssigneeByToken[token.id] ??
+                  token.assignedUserId ??
+                  "";
+                const assignedByLabel =
+                  token.assignedByName ??
+                  (token.assignedByUserId
+                    ? staffNameById.get(token.assignedByUserId)
+                    : null);
+                const assignedAtLabel = formatAssignedAt(token.assignedAt);
+                const canCancel =
+                  token.status !== "DONE" && token.status !== "CANCELLED";
 
                 return (
                   <div
@@ -976,12 +1052,26 @@ export function TenantPortalView({
                         </div>
                       </div>
 
-                      {token.counterId &&
-                        counterNameById.get(token.counterId) && (
-                          <p className="text-xs text-slate-400">
-                            Counter: {counterNameById.get(token.counterId)}
+                      <div className="space-y-0.5 text-xs text-slate-400">
+                        {token.counterId &&
+                          counterNameById.get(token.counterId) && (
+                            <p>
+                              Counter: {counterNameById.get(token.counterId)}
+                            </p>
+                          )}
+                        {(token.assignedUserId || assignedByLabel) && (
+                          <p>
+                            {token.assignedUserId
+                              ? `Staff: ${staffNameById.get(token.assignedUserId) ?? token.assignedUserId}`
+                              : null}
+                            {assignedByLabel
+                              ? `${token.assignedUserId ? " · " : ""}Assigned by ${assignedByLabel}`
+                              : null}
+                            {assignedAtLabel ? ` at ${assignedAtLabel}` : null}
                           </p>
                         )}
+                      </div>
+
                       {activeTab === "reception" && !token.isPaid && (
                         <p className="text-xs text-amber-300">
                           Hidden from counters until marked Paid.
@@ -989,37 +1079,91 @@ export function TenantPortalView({
                       )}
                     </div>
 
-                    {activeTab === "reception" && !isCounterOperator ? (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onValidateToken(token.id, {
-                              isValidated: true,
-                              counterId: selectedCounterId || null,
-                            })
-                          }
-                          className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
-                        >
-                          Verify &amp; Assign
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onTogglePayment(token.id, !token.isPaid)
-                          }
-                          className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                            token.isPaid
-                              ? "border border-slate-700 bg-slate-950 text-slate-200"
-                              : "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
-                          }`}
-                        >
-                          {token.isPaid
-                            ? "Unmark Paid"
-                            : `Mark as Paid (${paymentMethod})`}
-                        </button>
+                    {activeTab === "reception" && canAssignStaff ? (
+                      <div className="space-y-2">
+                        {assignableStaff.length > 0 ? (
+                          <select
+                            value={assigneeId}
+                            onChange={(e) =>
+                              setSelectedAssigneeByToken((prev) => ({
+                                ...prev,
+                                [token.id]: e.target.value,
+                              }))
+                            }
+                            aria-label="Assign staff member"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                          >
+                            <option value="">
+                              Assign Staff (optional / counter queue)
+                            </option>
+                            {assignableStaff.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {getStaffLabel(s)} (@{s.username})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          staffLoadError && (
+                            <p className="text-[11px] text-amber-300">
+                              Staff dropdown unavailable ({staffLoadError}).
+                            </p>
+                          )
+                        )}
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onValidateToken(token.id, {
+                                isValidated: true,
+                                counterId: selectedCounterId || null,
+                                assignedUserId: assigneeId || null,
+                              })
+                            }
+                            className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                          >
+                            Verify &amp; Assign
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onTogglePayment(token.id, !token.isPaid)
+                            }
+                            className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                              token.isPaid
+                                ? "border border-slate-700 bg-slate-950 text-slate-200"
+                                : "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                            }`}
+                          >
+                            {token.isPaid
+                              ? "Unmark Paid"
+                              : `Mark as Paid (${paymentMethod})`}
+                          </button>
+                          {canCancel && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `Cancel token ${formatDisplayTokenCode(token.tokenCode, token.id)}?`,
+                                  )
+                                ) {
+                                  void onUpdateStatus(
+                                    token.id,
+                                    "CANCELLED",
+                                    token.counterId ?? null,
+                                  );
+                                }
+                              }}
+                              className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div className="flex flex-wrap gap-2">
@@ -1053,6 +1197,28 @@ export function TenantPortalView({
                         >
                           Complete
                         </button>
+                        {canCancel && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Cancel token ${formatDisplayTokenCode(token.tokenCode, token.id)}?`,
+                                )
+                              ) {
+                                void onUpdateStatus(
+                                  token.id,
+                                  "CANCELLED",
+                                  token.counterId ?? null,
+                                );
+                              }
+                            }}
+                            className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                          >
+                            Cancel
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

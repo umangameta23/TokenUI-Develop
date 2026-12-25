@@ -1,9 +1,11 @@
 import { useEffect, useRef } from "react";
 import * as signalR from "@microsoft/signalr";
+import { TokenDto } from "../types/api";
 
 interface UseTokenHubOptions {
   tenantId: string | null | undefined;
   onRefresh: () => void;
+  onTokenUpdated?: (patch: Partial<TokenDto> & { id: string }) => void;
   pollIntervalMs?: number;
 }
 
@@ -25,13 +27,85 @@ function resolveHubUrl(): string {
   return "http://localhost:5009/hubs/tokens";
 }
 
+export function normalizeTokenPayload(
+  raw: Record<string, unknown> | null | undefined,
+): Partial<TokenDto> & { id: string } {
+  if (!raw || typeof raw !== "object") {
+    return { id: "" };
+  }
+
+  const id = (raw.id ?? raw.Id ?? "") as string;
+  const patch: Partial<TokenDto> & { id: string } = { id };
+
+  const setIfPresent = <K extends keyof TokenDto>(
+    key: K,
+    camel: string,
+    pascal: string,
+    transform?: (val: unknown) => TokenDto[K],
+  ) => {
+    if (camel in raw || pascal in raw) {
+      const value = raw[camel] !== undefined ? raw[camel] : raw[pascal];
+      patch[key] = transform ? transform(value) : (value as TokenDto[K]);
+    }
+  };
+
+  setIfPresent("tenantId", "tenantId", "TenantId");
+  setIfPresent("queueId", "queueId", "QueueId");
+  setIfPresent("tokenCode", "tokenCode", "TokenCode");
+  setIfPresent("status", "status", "Status", (v) =>
+    String(v ?? "").toUpperCase(),
+  );
+  setIfPresent("isPaid", "isPaid", "IsPaid", (v) => Boolean(v));
+  setIfPresent("paymentStatus", "paymentStatus", "PaymentStatus");
+  setIfPresent("isValidated", "isValidated", "IsValidated", (v) => Boolean(v));
+  setIfPresent(
+    "verificationStatus",
+    "verificationStatus",
+    "VerificationStatus",
+  );
+  setIfPresent("validatedAt", "validatedAt", "ValidatedAt", (v) =>
+    v == null ? null : String(v),
+  );
+  setIfPresent("paymentMethod", "paymentMethod", "PaymentMethod", (v) =>
+    v == null ? null : String(v),
+  );
+  setIfPresent("totalMinor", "totalMinor", "TotalMinor", (v) => Number(v ?? 0));
+  setIfPresent("serviceDate", "serviceDate", "ServiceDate", (v) =>
+    String(v ?? ""),
+  );
+  setIfPresent("counterId", "counterId", "CounterId", (v) =>
+    v == null ? null : String(v),
+  );
+  setIfPresent("assignedUserId", "assignedUserId", "AssignedUserId", (v) =>
+    v == null ? null : String(v),
+  );
+  setIfPresent(
+    "assignedByUserId",
+    "assignedByUserId",
+    "AssignedByUserId",
+    (v) => (v == null ? null : String(v)),
+  );
+  setIfPresent("assignedByName", "assignedByName", "AssignedByName", (v) =>
+    v == null ? null : String(v),
+  );
+  setIfPresent("assignedAt", "assignedAt", "AssignedAt", (v) =>
+    v == null ? null : String(v),
+  );
+
+  return patch;
+}
+
 export function useTokenHub({
   tenantId,
   onRefresh,
+  onTokenUpdated,
   pollIntervalMs = 12000,
 }: UseTokenHubOptions) {
   const refreshRef = useRef(onRefresh);
   refreshRef.current = onRefresh;
+
+  const tokenUpdatedRef = useRef(onTokenUpdated);
+  tokenUpdatedRef.current = onTokenUpdated;
 
   useEffect(() => {
     if (!tenantId) return;
@@ -53,8 +127,19 @@ export function useTokenHub({
       }
     };
 
+    const handleTokenUpdated = (raw: unknown) => {
+      if (cancelled) return;
+      if (raw && typeof raw === "object" && tokenUpdatedRef.current) {
+        const patch = normalizeTokenPayload(raw as Record<string, unknown>);
+        if (patch.id) {
+          tokenUpdatedRef.current(patch);
+        }
+      }
+      refreshRef.current();
+    };
+
     connection.on("TokenCreated", handleEvent);
-    connection.on("TokenUpdated", handleEvent);
+    connection.on("TokenUpdated", handleTokenUpdated);
     connection.on("TokenSequenceReset", handleEvent);
 
     connection.onreconnected(async () => {

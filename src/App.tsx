@@ -5,7 +5,7 @@ import { CustomerQrView } from "./features/customer-qr/CustomerQrView";
 import { SuperAdminView } from "./features/super-admin/SuperAdminView";
 import { TenantPortalView } from "./features/tenant-portal/TenantPortalView";
 import { TvBoardView } from "./features/tv-board/TvBoardView";
-import { useTokenHub } from "./hooks/useTokenHub";
+import { normalizeTokenPayload, useTokenHub } from "./hooks/useTokenHub";
 import { formatPortalRole } from "./utils/roleLabels";
 import type {
   AuthSession,
@@ -82,7 +82,7 @@ function loadSavedAuthSession(): AuthSession | null {
   try {
     const raw = window.sessionStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as AuthSession;
+    const parsed = JSON.parse(raw) as AuthSession & { UserId?: string | null };
     if (
       !parsed.expiresAt ||
       new Date(parsed.expiresAt).getTime() <= Date.now()
@@ -90,10 +90,101 @@ function loadSavedAuthSession(): AuthSession | null {
       window.sessionStorage.removeItem(AUTH_STORAGE_KEY);
       return null;
     }
-    return parsed;
+    return {
+      ...parsed,
+      userId: parsed.userId ?? parsed.UserId ?? null,
+    };
   } catch {
     return null;
   }
+}
+
+function normalizeTokenUpdate(
+  raw: Record<string, unknown>,
+  existing?: TokenDto,
+): TokenDto {
+  const patch = normalizeTokenPayload(raw);
+  const id = patch.id || existing?.id || "";
+  const isPaid =
+    patch.isPaid !== undefined ? patch.isPaid : (existing?.isPaid ?? false);
+  const isValidated =
+    patch.isValidated !== undefined
+      ? patch.isValidated
+      : (existing?.isValidated ?? false);
+
+  return {
+    ...(existing as TokenDto),
+    ...patch,
+    id,
+    tenantId: patch.tenantId ?? existing?.tenantId ?? "",
+    queueId: patch.queueId ?? existing?.queueId ?? "",
+    tokenCode: patch.tokenCode ?? existing?.tokenCode ?? "",
+    status: patch.status || existing?.status || "WAITING",
+    isPaid,
+    paymentStatus:
+      patch.paymentStatus ??
+      existing?.paymentStatus ??
+      (isPaid ? "PAID" : "PENDING"),
+    isValidated,
+    verificationStatus:
+      patch.verificationStatus ??
+      existing?.verificationStatus ??
+      (isValidated ? "VERIFIED" : "PENDING"),
+    validatedAt:
+      patch.validatedAt !== undefined
+        ? patch.validatedAt
+        : (existing?.validatedAt ?? null),
+    paymentMethod: (patch.paymentMethod !== undefined
+      ? patch.paymentMethod
+      : (existing?.paymentMethod ?? null)) as TokenDto["paymentMethod"],
+    counterId:
+      patch.counterId !== undefined
+        ? patch.counterId
+        : (existing?.counterId ?? null),
+    assignedUserId:
+      patch.assignedUserId !== undefined
+        ? patch.assignedUserId
+        : (existing?.assignedUserId ?? null),
+    assignedByUserId:
+      patch.assignedByUserId !== undefined
+        ? patch.assignedByUserId
+        : (existing?.assignedByUserId ?? null),
+    assignedByName:
+      patch.assignedByName !== undefined
+        ? patch.assignedByName
+        : (existing?.assignedByName ?? null),
+    assignedAt:
+      patch.assignedAt !== undefined
+        ? patch.assignedAt
+        : (existing?.assignedAt ?? null),
+    totalMinor:
+      patch.totalMinor !== undefined
+        ? patch.totalMinor
+        : (existing?.totalMinor ?? 0),
+    serviceDate: patch.serviceDate || existing?.serviceDate || "",
+    customerName: existing?.customerName ?? "",
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+  };
+}
+
+function normalizeTenant(raw: TenantDto & Record<string, unknown>): TenantDto {
+  const isActiveRaw = raw.isActive ?? raw.IsActive;
+  const isOpenRaw = raw.isOpen ?? raw.IsOpen ?? raw.is_open;
+  const latRaw = raw.latitude ?? raw.Latitude ?? raw.lat ?? raw.Lat;
+  const lngRaw = raw.longitude ?? raw.Longitude ?? raw.lng ?? raw.Lng;
+
+  return {
+    ...raw,
+    id: String(raw.id ?? raw.Id ?? ""),
+    name: String(raw.name ?? raw.Name ?? ""),
+    slug: String(raw.slug ?? raw.Slug ?? ""),
+    city: (raw.city ?? raw.City ?? null) as string | null,
+    postalCode: (raw.postalCode ?? raw.PostalCode ?? null) as string | null,
+    latitude: latRaw !== undefined && latRaw !== null ? Number(latRaw) : null,
+    longitude: lngRaw !== undefined && lngRaw !== null ? Number(lngRaw) : null,
+    isActive: isActiveRaw === undefined ? true : Boolean(isActiveRaw),
+    isOpen: isOpenRaw === undefined ? true : Boolean(isOpenRaw),
+  };
 }
 
 export function App() {
@@ -137,6 +228,8 @@ export function App() {
   const [recentlyUpdatedTenantId, setRecentlyUpdatedTenantId] = useState<
     string | null
   >(null);
+
+  const activeNavTab: Surface = pendingLoginSurface ?? surface;
 
   const showToast = useCallback(
     (message: string, tone: "success" | "error" = "success") => {
@@ -218,11 +311,52 @@ export function App() {
     }
   }, [activeTenant, useScopedTokens]);
 
+  const syncCustomerTokens = useCallback(
+    (tenantId: string, updater: (prev: TokenDto[]) => TokenDto[]) => {
+      setCustomerTokens((prev) => {
+        const next = updater(prev).filter((t) => t.status !== "CANCELLED");
+        window.localStorage.setItem(
+          `tokenflow_customer_tokens_${tenantId}`,
+          JSON.stringify(next),
+        );
+        setLastToken(next[0] ?? null);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleHubTokenUpdated = useCallback(
+    (patch: Partial<TokenDto> & { id: string }) => {
+      if (!patch.id) return;
+
+      setTokens((prev) =>
+        prev.map((t) =>
+          t.id === patch.id
+            ? normalizeTokenUpdate(patch as Record<string, unknown>, t)
+            : t,
+        ),
+      );
+
+      if (activeTenant) {
+        syncCustomerTokens(activeTenant.id, (prev) =>
+          prev.map((t) =>
+            t.id === patch.id
+              ? normalizeTokenUpdate(patch as Record<string, unknown>, t)
+              : t,
+          ),
+        );
+      }
+    },
+    [activeTenant, syncCustomerTokens],
+  );
+
   useTokenHub({
     tenantId: activeTenant?.id,
     onRefresh: () => {
       void refreshActiveTenantTokens();
     },
+    onTokenUpdated: handleHubTokenUpdated,
     pollIntervalMs: 8000,
   });
 
@@ -260,22 +394,29 @@ export function App() {
   );
 
   const handleAuthenticated = useCallback(
-    (session: AuthSession) => {
-      setAuthSession(session);
-      window.sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+    (session: AuthSession & { UserId?: string | null }) => {
+      const normalizedSession: AuthSession = {
+        ...session,
+        userId: session.userId ?? session.UserId ?? null,
+      };
+      setAuthSession(normalizedSession);
+      window.sessionStorage.setItem(
+        AUTH_STORAGE_KEY,
+        JSON.stringify(normalizedSession),
+      );
 
-      if (session.tenantId) {
-        setSelectedTenantId(session.tenantId);
+      if (normalizedSession.tenantId) {
+        setSelectedTenantId(normalizedSession.tenantId);
       }
 
       const target: Surface =
         pendingLoginSurface ??
-        (session.role === "SUPER_ADMIN" ? "ops" : "vendor");
+        (normalizedSession.role === "SUPER_ADMIN" ? "ops" : "vendor");
       setPendingLoginSurface(null);
       setSurface(target);
       window.sessionStorage.setItem("tokenflow_surface", target);
       showToast(
-        `Signed in as ${formatPortalRole(session.role, activeTenant?.mode)}.`,
+        `Signed in as ${formatPortalRole(normalizedSession.role, activeTenant?.mode)}.`,
         "success",
       );
     },
@@ -317,7 +458,11 @@ export function App() {
       const list = await tokenFlowApi.listTenants({
         includeInactive: includeInactiveInOps,
       });
-      setTenants(list);
+      setTenants(
+        list.map((t) =>
+          normalizeTenant(t as TenantDto & Record<string, unknown>),
+        ),
+      );
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to load tenants.";
@@ -350,7 +495,11 @@ export function App() {
           lng: merged.lng,
           postalCode: merged.postalCode,
         });
-        setTenants(list);
+        setTenants(
+          list.map((t) =>
+            normalizeTenant(t as TenantDto & Record<string, unknown>),
+          ),
+        );
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : "Failed to load tenants.";
@@ -447,21 +596,6 @@ export function App() {
       });
   }, [activeTenant, useScopedTokens, authSession?.role, authSession?.tenantId]);
 
-  const syncCustomerTokens = useCallback(
-    (tenantId: string, updater: (prev: TokenDto[]) => TokenDto[]) => {
-      setCustomerTokens((prev) => {
-        const next = updater(prev).filter((t) => t.status !== "CANCELLED");
-        window.localStorage.setItem(
-          `tokenflow_customer_tokens_${tenantId}`,
-          JSON.stringify(next),
-        );
-        setLastToken(next[0] ?? null);
-        return next;
-      });
-    },
-    [],
-  );
-
   const handleToggleTenantActive = async (
     tenantId: string,
     isActive: boolean,
@@ -470,19 +604,50 @@ export function App() {
     setErrorMessage(null);
     try {
       const updated = await tokenFlowApi.setTenantActive(tenantId, isActive);
+      const normalized = normalizeTenant(
+        updated as TenantDto & Record<string, unknown>,
+      );
       setTenants((prev) =>
         prev.map((t) =>
-          t.id === tenantId ? { ...t, ...updated, isActive } : t,
+          t.id === tenantId ? { ...t, ...normalized, isActive } : t,
         ),
       );
       highlightTenant(tenantId);
       showToast(
-        `Store status updated to ${isActive ? "Open" : "Closed"}.`,
+        `Tenant account ${isActive ? "activated" : "deactivated"}.`,
         "success",
       );
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : "Failed to update store status.";
+        err instanceof Error ? err.message : "Failed to update tenant status.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleTenantOpen = async (tenantId: string, isOpen: boolean) => {
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const updated = await tokenFlowApi.setTenantOpen(tenantId, isOpen);
+      const normalized = normalizeTenant(
+        updated as TenantDto & Record<string, unknown>,
+      );
+      setTenants((prev) =>
+        prev.map((t) =>
+          t.id === tenantId ? { ...t, ...normalized, isOpen } : t,
+        ),
+      );
+      highlightTenant(tenantId);
+      showToast(
+        `Store marked as ${isOpen ? "Open" : "Closed"} for the day.`,
+        "success",
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update open status.";
       setErrorMessage(msg);
       showToast(msg, "error");
     } finally {
@@ -496,7 +661,13 @@ export function App() {
     metadata: Record<string, string>;
     items: TokenItemInput[];
   }) => {
-    if (!activeTenant || !activeTenant.isActive) return;
+    if (
+      !activeTenant ||
+      !activeTenant.isActive ||
+      activeTenant.isOpen === false
+    ) {
+      return;
+    }
 
     const queueId = activeTenant.defaultQueueId ?? activeTenant.id;
     setBusy(true);
@@ -549,9 +720,25 @@ export function App() {
         tokenId,
         { status, counterId: counterId ?? null },
       );
-      setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setTokens((prev) =>
+        prev.map((t) =>
+          t.id === updated.id
+            ? normalizeTokenUpdate(
+                updated as unknown as Record<string, unknown>,
+                t,
+              )
+            : t,
+        ),
+      );
       syncCustomerTokens(activeTenant.id, (prev) =>
-        prev.map((t) => (t.id === updated.id ? updated : t)),
+        prev.map((t) =>
+          t.id === updated.id
+            ? normalizeTokenUpdate(
+                updated as unknown as Record<string, unknown>,
+                t,
+              )
+            : t,
+        ),
       );
       showToast(`Token marked as ${status}.`, "success");
     } catch (err) {
@@ -575,9 +762,25 @@ export function App() {
         tokenId,
         isPaid,
       );
-      setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setTokens((prev) =>
+        prev.map((t) =>
+          t.id === updated.id
+            ? normalizeTokenUpdate(
+                updated as unknown as Record<string, unknown>,
+                t,
+              )
+            : t,
+        ),
+      );
       syncCustomerTokens(activeTenant.id, (prev) =>
-        prev.map((t) => (t.id === updated.id ? updated : t)),
+        prev.map((t) =>
+          t.id === updated.id
+            ? normalizeTokenUpdate(
+                updated as unknown as Record<string, unknown>,
+                t,
+              )
+            : t,
+        ),
       );
       showToast(
         isPaid ? "Payment marked as PAID." : "Payment marked as UNPAID.",
@@ -600,6 +803,7 @@ export function App() {
       markPaid?: boolean;
       paymentMethod?: PaymentMethod;
       counterId?: string | null;
+      assignedUserId?: string | null;
     },
   ) => {
     if (!activeTenant) return;
@@ -607,22 +811,34 @@ export function App() {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const updated = await tokenFlowApi.validateToken(
-        activeTenant.id,
-        tokenId,
-        {
-          isValidated: payload.isValidated,
-          markPaid: payload.markPaid,
-          paymentMethod: payload.paymentMethod,
-          counterId: payload.counterId ?? null,
-        },
-      );
-      setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      const res = await tokenFlowApi.validateToken(activeTenant.id, tokenId, {
+        isValidated: payload.isValidated,
+        markPaid: payload.markPaid,
+        paymentMethod: payload.paymentMethod,
+        counterId: payload.counterId ?? null,
+        assignedUserId: payload.assignedUserId ?? null,
+      });
+
+      setTokens((prev) => {
+        const existing = prev.find((t) => t.id === tokenId);
+        const merged = normalizeTokenUpdate(
+          res as unknown as Record<string, unknown>,
+          existing,
+        );
+        return prev.map((t) => (t.id === merged.id ? merged : t));
+      });
+
       syncCustomerTokens(activeTenant.id, (prev) =>
-        prev.map((t) => (t.id === updated.id ? updated : t)),
+        prev.map((t) =>
+          t.id === tokenId
+            ? normalizeTokenUpdate(res as unknown as Record<string, unknown>, t)
+            : t,
+        ),
       );
+
+      const code = res.tokenCode ?? "Token";
       showToast(
-        `Token ${updated.tokenCode} verified${
+        `${code} verified${
           payload.markPaid
             ? ` & paid (${payload.paymentMethod ?? "OFFLINE"})`
             : ""
@@ -701,10 +917,31 @@ export function App() {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const created = await tokenFlowApi.enrollTenant(payload);
-      setTenants((prev) => [created, ...prev]);
+      const createdRaw = await tokenFlowApi.enrollTenant(payload);
+      const created = normalizeTenant(
+        createdRaw as TenantDto & Record<string, unknown>,
+      );
+
+      setTenants((prev) => [
+        created,
+        ...prev.filter((t) => t.id !== created.id),
+      ]);
       handleSelectTenant(created.id);
       highlightTenant(created.id);
+
+      try {
+        const refreshed = await tokenFlowApi.listTenants({
+          includeInactive: true,
+        });
+        setTenants(
+          refreshed.map((t) =>
+            normalizeTenant(t as TenantDto & Record<string, unknown>),
+          ),
+        );
+      } catch {
+        // Keep the normalized optimistic entry on transient refresh failure
+      }
+
       showToast(`Onboarded "${created.name}".`, "success");
       return created;
     } catch (err) {
@@ -880,7 +1117,7 @@ export function App() {
                 type="button"
                 onClick={() => navigateSurface("customer")}
                 className={`rounded-lg px-3 py-1.5 text-sm ${
-                  surface === "customer"
+                  activeNavTab === "customer"
                     ? "bg-emerald-500 font-medium text-slate-950"
                     : "bg-slate-800 text-slate-300"
                 }`}
@@ -891,7 +1128,7 @@ export function App() {
                 type="button"
                 onClick={() => navigateSurface("vendor")}
                 className={`rounded-lg px-3 py-1.5 text-sm ${
-                  surface === "vendor"
+                  activeNavTab === "vendor"
                     ? "bg-sky-500 font-medium text-slate-950"
                     : "bg-slate-800 text-slate-300"
                 }`}
@@ -900,20 +1137,9 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => navigateSurface("tv")}
-                className={`rounded-lg px-3 py-1.5 text-sm ${
-                  surface === "tv"
-                    ? "bg-indigo-500 font-medium text-slate-950"
-                    : "bg-slate-800 text-slate-300"
-                }`}
-              >
-                TV Board
-              </button>
-              <button
-                type="button"
                 onClick={() => navigateSurface("ops")}
                 className={`rounded-lg px-3 py-1.5 text-sm ${
-                  surface === "ops"
+                  activeNavTab === "ops"
                     ? "bg-amber-500 font-medium text-slate-950"
                     : "bg-slate-800 text-slate-300"
                 }`}
@@ -984,8 +1210,12 @@ export function App() {
         ) : surface === "vendor" ? (
           hasAccessToSurface("vendor", authSession) && activeTenant ? (
             <TenantPortalView
-              tenant={activeTenant}
+              tenant={{
+                ...activeTenant,
+                isActive: activeTenant.isOpen ?? activeTenant.isActive,
+              }}
               currentRole={authSession?.role ?? "TENANT_ADMIN"}
+              currentUserId={authSession?.userId ?? null}
               assignedCounterIds={authSession?.assignedCounterIds ?? []}
               tokens={tokens}
               catalog={catalog}
@@ -997,8 +1227,8 @@ export function App() {
               onResetTokens={handleResetTokens}
               onRunWrapUp={handleRunWrapUp}
               onAddCatalogItem={handleAddCatalogItem}
-              onToggleOpenStatus={(isActive) =>
-                handleToggleTenantActive(activeTenant.id, isActive)
+              onToggleOpenStatus={(isOpen) =>
+                handleToggleTenantOpen(activeTenant.id, isOpen)
               }
             />
           ) : (
@@ -1063,6 +1293,7 @@ export function App() {
                   const isOrder =
                     String(t.mode ?? "").toLowerCase() === "order_queue" ||
                     String(t.mode ?? "").toLowerCase() === "orderqueue";
+                  const isOpenToday = t.isOpen !== false;
                   return (
                     <button
                       key={t.id}
@@ -1074,8 +1305,14 @@ export function App() {
                         <span className="font-semibold text-white">
                           {t.name}
                         </span>
-                        <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-                          Open
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                            isOpenToday
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-rose-500/20 text-rose-300"
+                          }`}
+                        >
+                          {isOpenToday ? "Open" : "Closed"}
                         </span>
                       </div>
                       <p className="text-xs text-slate-400">
@@ -1108,7 +1345,11 @@ export function App() {
               </button>
             )}
             <CustomerQrView
-              tenant={activeTenant}
+              tenant={{
+                ...activeTenant,
+                isActive:
+                  activeTenant.isActive && activeTenant.isOpen !== false,
+              }}
               catalog={catalog}
               busy={busy}
               lastToken={lastToken}

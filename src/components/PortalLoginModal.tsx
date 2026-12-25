@@ -82,9 +82,13 @@ export function PortalLoginModal({
         );
       }
 
-      const data = (await res.json()) as AuthSessionResponse;
+      const data = (await res.json()) as AuthSessionResponse & {
+        userId?: string | null;
+        UserId?: string | null;
+      };
       const session: AuthSession = {
         token: data.token,
+        userId: data.userId ?? data.UserId ?? null,
         role: data.role as PortalRole,
         tenantId: data.tenantId,
         displayName: data.displayName,

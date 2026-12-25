@@ -20,12 +20,13 @@ export type PortalRole =
 
 export interface AuthSession {
   token: string;
+  userId?: string | null;
   role: PortalRole;
   tenantId?: string | null;
   displayName: string;
-  canExport: boolean;
+  canExport?: boolean;
   assignedCounterIds?: string[];
-  expiresAt: string;
+  expiresAt?: string;
   mustChangePassword?: boolean;
 }
 
@@ -57,10 +58,16 @@ export interface TokenDto {
   queueId: string;
   counterId?: string | null;
   stationId?: string | null;
+  assignedUserId?: string | null;
+  assignedByUserId?: string | null;
+  assignedByName?: string | null;
+  assignedAt?: string | null;
   tokenCode: string;
   status: TokenStatus | string;
   isPaid?: boolean;
+  paymentStatus?: "PAID" | "PENDING" | string;
   isValidated?: boolean;
+  verificationStatus?: "VERIFIED" | "PENDING" | string;
   validatedAt?: string | null;
   paymentMethod?: PaymentMethod | string | null;
   customerName: string;
@@ -95,6 +102,7 @@ export interface TenantDto {
   defaultQueueId?: string | null;
   isActive: boolean;
   createdAt: string;
+  isOpen?: boolean;
 }
 
 export interface EnrollTenantRequest {

@@ -138,7 +138,10 @@ class TokenFlowApiClient {
     if (params?.postalCode) qs.set("postalCode", params.postalCode);
 
     const query = qs.toString();
-    return this.request<TenantDto[]>(`/api/tenants${query ? `?${query}` : ""}`);
+    return this.request<TenantDto[]>(
+      `/api/tenants${query ? `?${query}` : ""}`,
+      { cache: "no-store" },
+    );
   }
 
   enrollTenant(payload: EnrollTenantRequest): Promise<TenantDto> {
@@ -274,11 +277,12 @@ class TokenFlowApiClient {
   validateToken(
     tenantId: string,
     tokenId: string,
-    payload: ValidateTokenRequest,
+    payload: ValidateTokenRequest & { assignedUserId?: string | null },
   ): Promise<TokenDto> {
     const body: Record<string, unknown> = {
       isValidated: payload.isValidated,
       counterId: payload.counterId ?? null,
+      assignedUserId: payload.assignedUserId ?? null,
     };
     if (payload.markPaid !== undefined) {
       body.markPaid = payload.markPaid;
@@ -300,6 +304,13 @@ class TokenFlowApiClient {
     return this.request<void>(`/api/tenants/${tenantId}/tokens/reset`, {
       method: "POST",
       body: JSON.stringify({ serviceDate }),
+    });
+  }
+
+  setTenantOpen(tenantId: string, isOpen: boolean): Promise<TenantDto> {
+    return this.request<TenantDto>(`/api/tenants/${tenantId}/open`, {
+      method: "PATCH",
+      body: JSON.stringify({ isOpen }),
     });
   }
 
