@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { enrollTenantAdmin } from "../../api/authApi";
 import { getRoleLabels } from "../../utils/roleLabels";
 import type {
@@ -13,6 +13,13 @@ const API_BASE =
     /\/+$/,
     "",
   ) || "http://localhost:5009";
+
+type TenantExtraFields = TenantDto & {
+  billingName?: string | null;
+  adminUsername?: string | null;
+  adminEmail?: string | null;
+  adminMobile?: string | null;
+};
 
 function toSlug(value: string): string {
   return value
@@ -85,6 +92,7 @@ interface SuperAdminViewProps {
   includeInactive: boolean;
   recentlyUpdatedTenantId: string | null;
   onToggleIncludeInactive: (value: boolean) => void;
+  onTenantUpdated?: () => Promise<void> | void;
   onSelectTenant: (tenantId: string) => void;
   onEnrollTenant: (
     payload: EnrollTenantRequest,
@@ -107,12 +115,14 @@ export function SuperAdminView({
   includeInactive,
   recentlyUpdatedTenantId,
   onToggleIncludeInactive,
+  onTenantUpdated,
   onSelectTenant,
   onEnrollTenant,
   onUpdatePlan,
   onToggleTenantActive,
 }: SuperAdminViewProps) {
   const [name, setName] = useState("");
+  const [billingName, setBillingName] = useState("");
   const [slug, setSlug] = useState("");
   const [mode, setMode] = useState<BusinessMode>("order_queue");
   const [plan, setPlan] = useState<SubscriptionPlan>("FREE");
@@ -132,7 +142,51 @@ export function SuperAdminView({
     message: string;
   } | null>(null);
 
+  // Optimistic edits for existing tenants until BE refresh completes
+  const [tenantOverrides, setTenantOverrides] = useState<
+    Record<string, Partial<TenantExtraFields>>
+  >({});
+
+  // Edit Tenant modal state
+  const [editingTenant, setEditingTenant] = useState<TenantExtraFields | null>(
+    null,
+  );
+  const [editDisplayName, setEditDisplayName] = useState("");
+  const [editBillingName, setEditBillingName] = useState("");
+  const [editCity, setEditCity] = useState("");
+  const [editPostalCode, setEditPostalCode] = useState("");
+  const [editHandoffTarget, setEditHandoffTarget] = useState("");
+  const [editAdminUsername, setEditAdminUsername] = useState("");
+  const [editAdminEmail, setEditAdminEmail] = useState("");
+  const [editAdminMobile, setEditAdminMobile] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+
   const labels = getRoleLabels(mode);
+
+  const resolvedTenants = useMemo<TenantExtraFields[]>(
+    () =>
+      tenants.map((t) => ({
+        ...(t as TenantExtraFields),
+        ...(tenantOverrides[t.id] ?? {}),
+      })),
+    [tenants, tenantOverrides],
+  );
+
+  const kpis = useMemo(() => {
+    const active = resolvedTenants.filter((t) => t.isActive).length;
+    const inactive = resolvedTenants.length - active;
+    const orderQueues = resolvedTenants.filter(
+      (t) => t.mode === "order_queue",
+    ).length;
+    const tokenQueues = resolvedTenants.length - orderQueues;
+    return {
+      total: resolvedTenants.length,
+      active,
+      inactive,
+      orderQueues,
+      tokenQueues,
+    };
+  }, [resolvedTenants]);
 
   const handleModeChange = (nextMode: BusinessMode) => {
     setMode(nextMode);
@@ -158,6 +212,104 @@ export function SuperAdminView({
     );
   };
 
+  const openEditTenant = (t: TenantExtraFields) => {
+    setEditingTenant(t);
+    setEditDisplayName(t.name);
+    setEditBillingName(t.billingName ?? t.name);
+    setEditCity(t.city ?? "");
+    setEditPostalCode(t.postalCode ?? "");
+    setEditHandoffTarget(t.handoffTarget ?? "");
+    setEditAdminUsername(t.adminUsername ?? "");
+    setEditAdminEmail(t.adminEmail ?? "");
+    setEditAdminMobile(t.adminMobile ?? "");
+    setAdminSeedStatus(null);
+  };
+
+  const handleSaveEditTenant = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingTenant || !editDisplayName.trim()) return;
+
+    const targetTenantId = editingTenant.id;
+    const trimmedName = editDisplayName.trim();
+    const trimmedBilling = editBillingName.trim() || trimmedName;
+    const trimmedCity = editCity.trim() || undefined;
+    const trimmedPostal = editPostalCode.trim() || undefined;
+    const trimmedHandoff = editHandoffTarget.trim() || undefined;
+    const trimmedAdminUser = editAdminUsername.trim() || undefined;
+    const trimmedAdminEmail = editAdminEmail.trim() || undefined;
+    const trimmedAdminMobile = editAdminMobile.trim() || undefined;
+
+    setEditSaving(true);
+    setAdminSeedStatus(null);
+
+    const patchPayload = {
+      name: trimmedName,
+      billingName: trimmedBilling,
+      city: trimmedCity ?? null,
+      postalCode: trimmedPostal ?? null,
+      handoffTarget: trimmedHandoff ?? null,
+      adminUsername: trimmedAdminUser ?? null,
+      adminEmail: trimmedAdminEmail ?? null,
+      adminMobile: trimmedAdminMobile ?? null,
+    };
+
+    // Optimistic UI update so demo flow stays smooth
+    setTenantOverrides((prev) => ({
+      ...prev,
+      [targetTenantId]: {
+        ...(prev[targetTenantId] ?? {}),
+        name: trimmedName,
+        billingName: trimmedBilling,
+        city: trimmedCity,
+        postalCode: trimmedPostal,
+        handoffTarget: trimmedHandoff,
+        adminUsername: trimmedAdminUser,
+        adminEmail: trimmedAdminEmail,
+        adminMobile: trimmedAdminMobile,
+      },
+    }));
+
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
+      const res = await fetch(`${API_BASE}/api/tenants/${targetTenantId}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(patchPayload),
+      });
+
+      if (!res.ok) {
+        setAdminSeedStatus({
+          type: "error",
+          message: `Updated locally for demo, but backend returned ${res.status}.`,
+        });
+      } else {
+        setTenantOverrides((prev) => {
+          const next = { ...prev };
+          delete next[targetTenantId];
+          return next;
+        });
+        await onTenantUpdated?.();
+        setAdminSeedStatus({
+          type: "success",
+          message: `Saved details for "${trimmedName}" (admin password unchanged).`,
+        });
+      }
+      setEditingTenant(null);
+    } catch {
+      setAdminSeedStatus({
+        type: "error",
+        message: `Updated locally for demo, but API call failed.`,
+      });
+      setEditingTenant(null);
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const handleEnrollSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmedName = name.trim();
@@ -165,6 +317,7 @@ export function SuperAdminView({
 
     setAdminSeedStatus(null);
 
+    const trimmedBillingName = billingName.trim() || trimmedName;
     const trimmedSlug = slug.trim() || undefined;
     const trimmedAdminUsername = adminUsername.trim();
     const rawAdminPassword = adminPassword;
@@ -174,8 +327,9 @@ export function SuperAdminView({
     const parsedLat = latitude.trim() ? Number(latitude) : undefined;
     const parsedLng = longitude.trim() ? Number(longitude) : undefined;
 
-    const enrollResult = await onEnrollTenant({
+    const payload = {
       name: trimmedName,
+      billingName: trimmedBillingName,
       slug: trimmedSlug,
       mode,
       plan,
@@ -193,7 +347,9 @@ export function SuperAdminView({
       canExport,
       adminEmail: trimmedAdminEmail || undefined,
       adminMobile: trimmedAdminMobile || undefined,
-    });
+    } as EnrollTenantRequest;
+
+    const enrollResult = await onEnrollTenant(payload);
 
     if (trimmedAdminUsername && rawAdminPassword) {
       const resolvedTenantId = await resolveEnrolledTenantId({
@@ -243,6 +399,7 @@ export function SuperAdminView({
     }
 
     setName("");
+    setBillingName("");
     setSlug("");
     setPostalCode("");
     setLatitude("");
@@ -256,6 +413,32 @@ export function SuperAdminView({
 
   return (
     <div className="space-y-5">
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Total Tenants</p>
+          <p className="mt-0.5 text-lg font-bold text-white">{kpis.total}</p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Active</p>
+          <p className="mt-0.5 text-lg font-bold text-emerald-400">
+            {kpis.active}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Inactive</p>
+          <p className="mt-0.5 text-lg font-bold text-rose-300">
+            {kpis.inactive}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Order / Token</p>
+          <p className="mt-0.5 text-lg font-bold text-sky-300">
+            {kpis.orderQueues} / {kpis.tokenQueues}
+          </p>
+        </div>
+      </div>
+
       <form
         onSubmit={handleEnrollSubmit}
         className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5"
@@ -291,13 +474,20 @@ export function SuperAdminView({
           </div>
         )}
 
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-3">
           <input
             type="text"
             required
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Business Name (e.g., Sri ram Vada Pav)"
+            placeholder="Display Name (shown to customers) *"
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white"
+          />
+          <input
+            type="text"
+            value={billingName}
+            onChange={(e) => setBillingName(e.target.value)}
+            placeholder="Billing / Legal Name (optional)"
             className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white"
           />
           <input
@@ -424,7 +614,7 @@ export function SuperAdminView({
       <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900 p-5">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-semibold text-white">
-            Tenants ({tenants.length})
+            Tenants ({resolvedTenants.length})
           </h3>
           <label className="flex items-center gap-2 text-xs text-slate-300">
             <input
@@ -437,7 +627,7 @@ export function SuperAdminView({
         </div>
 
         <div className="grid gap-3 md:grid-cols-2">
-          {tenants.map((t) => {
+          {resolvedTenants.map((t) => {
             const isSelected = activeTenant?.id === t.id;
             const isHighlighted = recentlyUpdatedTenantId === t.id;
             return (
@@ -460,13 +650,13 @@ export function SuperAdminView({
                     {t.name}
                   </button>
                   <span
-                    className={`rounded-full px-2 py-0.5 text-xs ${
+                    className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                       t.isActive
                         ? "bg-emerald-500/20 text-emerald-300"
                         : "bg-rose-500/20 text-rose-300"
                     }`}
                   >
-                    {t.isActive ? "Open" : "Closed"}
+                    {t.isActive ? "Active" : "Inactive"}
                   </span>
                 </div>
 
@@ -476,6 +666,22 @@ export function SuperAdminView({
                     ? ` · GPS ${t.latitude.toFixed(4)}, ${t.longitude.toFixed(4)}`
                     : " · No GPS"}
                 </p>
+
+                {(t.billingName ||
+                  t.adminUsername ||
+                  t.adminEmail ||
+                  t.adminMobile) && (
+                  <p className="text-[11px] text-slate-500">
+                    {t.billingName && t.billingName !== t.name
+                      ? `Billing: ${t.billingName}`
+                      : null}
+                    {t.adminUsername
+                      ? `${t.billingName && t.billingName !== t.name ? " · " : ""}Admin: @${t.adminUsername}`
+                      : null}
+                    {t.adminEmail ? ` · ${t.adminEmail}` : null}
+                    {t.adminMobile ? ` · ${t.adminMobile}` : null}
+                  </p>
+                )}
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <select
@@ -494,11 +700,22 @@ export function SuperAdminView({
                   </select>
                   <button
                     type="button"
+                    onClick={() => openEditTenant(t)}
+                    className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
                     disabled={busy}
                     onClick={() => void onToggleTenantActive(t.id, !t.isActive)}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold disabled:opacity-50 ${
+                      t.isActive
+                        ? "border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                        : "border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    }`}
                   >
-                    {t.isActive ? "Close" : "Open"}
+                    {t.isActive ? "Deactivate" : "Activate"}
                   </button>
                 </div>
               </div>
@@ -506,6 +723,119 @@ export function SuperAdminView({
           })}
         </div>
       </div>
+
+      {editingTenant && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <form
+            onSubmit={handleSaveEditTenant}
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-white">
+                  Edit Tenant: {editingTenant.name}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Update business details or admin login/recovery contact info
+                  (password is never shown or changed here).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTenant(null)}
+                className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-300"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="text"
+                required
+                value={editDisplayName}
+                onChange={(e) => setEditDisplayName(e.target.value)}
+                placeholder="Display Name *"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={editBillingName}
+                onChange={(e) => setEditBillingName(e.target.value)}
+                placeholder="Billing / Legal Name"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={editCity}
+                onChange={(e) => setEditCity(e.target.value)}
+                placeholder="City"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={editPostalCode}
+                onChange={(e) => setEditPostalCode(e.target.value)}
+                placeholder="PIN Code"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={editHandoffTarget}
+                onChange={(e) => setEditHandoffTarget(e.target.value)}
+                placeholder="Handoff / Desk Label"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white sm:col-span-2"
+              />
+            </div>
+
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <p className="text-xs font-medium text-slate-300">
+                Tenant Admin Contact / Recovery Info
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={editAdminUsername}
+                  onChange={(e) => setEditAdminUsername(e.target.value)}
+                  placeholder="Login ID / Username"
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white sm:col-span-2"
+                />
+                <input
+                  type="email"
+                  value={editAdminEmail}
+                  onChange={(e) => setEditAdminEmail(e.target.value)}
+                  placeholder="Admin Email"
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+                <input
+                  type="tel"
+                  value={editAdminMobile}
+                  onChange={(e) => setEditAdminMobile(e.target.value)}
+                  placeholder="Admin Mobile"
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingTenant(null)}
+                className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                {editSaving ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

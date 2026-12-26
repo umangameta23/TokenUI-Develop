@@ -32,6 +32,13 @@ interface ValidateTokenPayload {
   assignedUserId?: string | null;
 }
 
+interface CatalogUpdatePayload {
+  name: string;
+  category?: string;
+  unitPriceMinor: number;
+  isActive?: boolean;
+}
+
 interface TenantPortalViewProps {
   tenant: TenantDto;
   currentRole?: PortalRole;
@@ -68,6 +75,10 @@ interface TenantPortalViewProps {
     unitPriceMinor: number;
     skuCode?: string;
   }) => Promise<void> | void;
+  onUpdateCatalogItem?: (
+    itemId: string,
+    payload: CatalogUpdatePayload,
+  ) => Promise<void> | void;
   onToggleCatalogItemActive?: (
     itemId: string,
     isActive: boolean,
@@ -129,13 +140,15 @@ export function TenantPortalView({
   onResetTokens,
   onRunWrapUp,
   onAddCatalogItem,
+  onUpdateCatalogItem,
   onToggleCatalogItemActive,
   onBulkImportCatalog,
   onToggleOpenStatus,
 }: TenantPortalViewProps) {
   const role = normalizeRole(currentRole);
+  const isSuperAdmin = role === "SUPER_ADMIN";
   const isOrderQueue = useMemo(() => isOrderMode(tenant.mode), [tenant.mode]);
-  const isAdmin = role === "TENANT_ADMIN" || role === "SUPER_ADMIN";
+  const isAdmin = role === "TENANT_ADMIN";
   const isReceptionist = role === "FRONT_DESK";
   const isCounterOperator = role === "COUNTER_OPERATOR";
   const canAssignStaff = isAdmin || isReceptionist;
@@ -173,18 +186,22 @@ export function TenantPortalView({
     text: string;
   } | null>(null);
 
-  // Catalog + bulk JSON import
+  // Catalog + inline edit + bulk JSON import
   const [itemName, setItemName] = useState("");
   const [itemCategory, setItemCategory] = useState("");
   const [itemPriceRupees, setItemPriceRupees] = useState(
     isOrderQueue ? "" : "0",
   );
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editCategory, setEditCategory] = useState("");
+  const [editPriceRupees, setEditPriceRupees] = useState("0");
+  const [catalogEdits, setCatalogEdits] = useState<
+    Record<string, CatalogUpdatePayload>
+  >({});
   const [showBulkImport, setShowBulkImport] = useState(false);
   const [bulkJson, setBulkJson] = useState("");
   const [bulkError, setBulkError] = useState<string | null>(null);
-  const [localCatalogOverrides, setLocalCatalogOverrides] = useState<
-    Record<string, boolean>
-  >({});
 
   useEffect(() => {
     if (isCounterOperator) {
@@ -193,6 +210,13 @@ export function TenantPortalView({
   }, [isCounterOperator]);
 
   const loadCountersAndStaff = useCallback(async () => {
+    if (isSuperAdmin) {
+      setCounters([]);
+      setStaffList([]);
+      setStaffLoadError(null);
+      return;
+    }
+
     try {
       const counterRows = await tokenFlowApi.listCounters(tenant.id);
       setCounters(counterRows);
@@ -223,7 +247,7 @@ export function TenantPortalView({
           : "Unable to load counter operators for assignment.",
       );
     }
-  }, [assignedCounterIds, canAssignStaff, tenant.id]);
+  }, [assignedCounterIds, canAssignStaff, isSuperAdmin, tenant.id]);
 
   useEffect(() => {
     void loadCountersAndStaff();
@@ -258,11 +282,18 @@ export function TenantPortalView({
 
   const resolvedCatalog = useMemo(
     () =>
-      catalog.map((item) => ({
-        ...item,
-        isActive: localCatalogOverrides[item.id] ?? item.isActive,
-      })),
-    [catalog, localCatalogOverrides],
+      catalog.map((item) => {
+        const override = catalogEdits[item.id];
+        if (!override) return item;
+        return {
+          ...item,
+          name: override.name,
+          category: override.category,
+          unitPriceMinor: override.unitPriceMinor,
+          isActive: override.isActive ?? item.isActive,
+        };
+      }),
+    [catalog, catalogEdits],
   );
 
   const orderedTokens = useMemo(
@@ -281,6 +312,9 @@ export function TenantPortalView({
   const waitingCount = orderedTokens.filter(
     (t) => t.status === "WAITING",
   ).length;
+  const paidReadyCount = orderedTokens.filter(
+    (t) => t.isPaid && t.status !== "DONE" && t.status !== "CANCELLED",
+  ).length;
   const activeCount = orderedTokens.filter(
     (t) =>
       t.status === "CALLED" ||
@@ -292,6 +326,9 @@ export function TenantPortalView({
   const doneCount = orderedTokens.filter(
     (t) => t.status === "DONE" || t.status === "CANCELLED",
   ).length;
+  const paidRevenueMinor = orderedTokens
+    .filter((t) => t.isPaid && t.status !== "CANCELLED")
+    .reduce((sum, t) => sum + (t.totalMinor ?? t.subtotalMinor ?? 0), 0);
 
   const filteredTokens = useMemo(() => {
     const scoped = orderedTokens.filter((t) => {
@@ -335,6 +372,15 @@ export function TenantPortalView({
     isCounterOperator,
     orderedTokens,
   ]);
+
+  if (isSuperAdmin) {
+    return (
+      <div className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-6 text-sm text-amber-200">
+        Super Admin accounts do not access live tenant queues, customer orders,
+        or payment controls. Manage tenants from the Super Admin view.
+      </div>
+    );
+  }
 
   const handleSaveCounter = async (e: FormEvent) => {
     e.preventDefault();
@@ -416,9 +462,51 @@ export function TenantPortalView({
     setItemPriceRupees(isOrderQueue ? "" : "0");
   };
 
+  const startEditItem = (item: CatalogItemDto) => {
+    setEditingItemId(item.id);
+    setEditName(item.name);
+    setEditCategory(item.category ?? "");
+    setEditPriceRupees((item.unitPriceMinor / 100).toFixed(2));
+  };
+
+  const saveEditItem = async (item: CatalogItemDto) => {
+    if (!editName.trim()) return;
+    const nextMinor = Math.max(
+      0,
+      Math.round(Number(editPriceRupees || 0) * 100),
+    );
+    const payload: CatalogUpdatePayload = {
+      name: editName.trim(),
+      category: editCategory.trim() || undefined,
+      unitPriceMinor: nextMinor,
+      isActive: catalogEdits[item.id]?.isActive ?? item.isActive,
+    };
+
+    setCatalogEdits((prev) => ({
+      ...prev,
+      [item.id]: payload,
+    }));
+    setEditingItemId(null);
+
+    if (onUpdateCatalogItem) {
+      await onUpdateCatalogItem(item.id, payload);
+    }
+  };
+
   const handleToggleItemActive = async (item: CatalogItemDto) => {
-    const nextActive = !(localCatalogOverrides[item.id] ?? item.isActive);
-    setLocalCatalogOverrides((prev) => ({ ...prev, [item.id]: nextActive }));
+    const current = resolvedCatalog.find((c) => c.id === item.id) ?? item;
+    const nextActive = !current.isActive;
+
+    setCatalogEdits((prev) => ({
+      ...prev,
+      [item.id]: {
+        name: current.name,
+        category: current.category ?? undefined,
+        unitPriceMinor: current.unitPriceMinor,
+        isActive: nextActive,
+      },
+    }));
+
     if (onToggleCatalogItemActive) {
       await onToggleCatalogItemActive(item.id, nextActive);
     }
@@ -510,8 +598,8 @@ export function TenantPortalView({
             </span>
           </div>
           <p className="mt-1 text-sm text-slate-400">
-            {waitingCount} waiting · {activeCount} active · {doneCount} done ·{" "}
-            {counters.length} counters
+            Flow: Customer QR → Reception Verify &amp; Assign → Mark Paid →
+            Counter Done
           </p>
         </div>
 
@@ -564,6 +652,37 @@ export function TenantPortalView({
         </div>
       </div>
 
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Waiting</p>
+          <p className="mt-0.5 text-lg font-bold text-amber-300">
+            {waitingCount}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Paid &amp; Ready</p>
+          <p className="mt-0.5 text-lg font-bold text-emerald-300">
+            {paidReadyCount}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">In Progress</p>
+          <p className="mt-0.5 text-lg font-bold text-sky-300">{activeCount}</p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+          <p className="text-[11px] text-slate-400">Done Today</p>
+          <p className="mt-0.5 text-lg font-bold text-white">{doneCount}</p>
+        </div>
+        <div className="col-span-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3 sm:col-span-1">
+          <p className="text-[11px] text-slate-400">Paid Revenue</p>
+          <p className="mt-0.5 text-lg font-bold text-emerald-400">
+            {formatInrAmount(paidRevenueMinor)}
+          </p>
+        </div>
+      </div>
+
+      {/* Tabs + Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
         <div className="flex flex-wrap gap-2">
           {canAssignStaff && (
@@ -576,7 +695,13 @@ export function TenantPortalView({
                   : "bg-slate-800 text-slate-300"
               }`}
             >
-              Reception
+              Reception (
+              {
+                orderedTokens.filter(
+                  (t) => t.status !== "DONE" && t.status !== "CANCELLED",
+                ).length
+              }
+              )
             </button>
           )}
           <button
@@ -588,7 +713,7 @@ export function TenantPortalView({
                 : "bg-slate-800 text-slate-300"
             }`}
           >
-            Service Counters
+            Service Counters ({paidReadyCount})
           </button>
           {isAdmin && (
             <button
@@ -600,7 +725,7 @@ export function TenantPortalView({
                   : "bg-slate-800 text-slate-300"
               }`}
             >
-              Staff &amp; Counters
+              Staff &amp; Counters ({counters.length}/{staffList.length})
             </button>
           )}
         </div>
@@ -914,32 +1039,91 @@ export function TenantPortalView({
               )}
 
               {resolvedCatalog.length > 0 && (
-                <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-                  {resolvedCatalog.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs ${
-                        item.isActive
-                          ? "border-slate-800 bg-slate-950 text-slate-200"
-                          : "border-slate-800/60 bg-slate-950/50 text-slate-500"
-                      }`}
-                    >
-                      <span>
-                        {item.name} · ₹{(item.unitPriceMinor / 100).toFixed(2)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleItemActive(item)}
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                <div className="space-y-2 border-t border-slate-800 pt-3">
+                  <div className="flex flex-wrap gap-2">
+                    {resolvedCatalog.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs ${
                           item.isActive
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-slate-800 text-slate-400"
+                            ? "border-slate-800 bg-slate-950 text-slate-200"
+                            : "border-slate-800/60 bg-slate-950/50 text-slate-500"
                         }`}
                       >
-                        {item.isActive ? "Active" : "Inactive"}
-                      </button>
+                        <span>
+                          {item.name} · ₹
+                          {(item.unitPriceMinor / 100).toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => startEditItem(item)}
+                          className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 hover:bg-slate-700"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleItemActive(item)}
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            item.isActive
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {item.isActive ? "Active" : "Inactive"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {editingItemId && (
+                    <div className="grid gap-2 rounded-xl border border-sky-500/40 bg-slate-950 p-3 md:grid-cols-5">
+                      <input
+                        type="text"
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        placeholder="Name"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white md:col-span-2"
+                      />
+                      <input
+                        type="text"
+                        value={editCategory}
+                        onChange={(e) => setEditCategory(e.target.value)}
+                        placeholder="Category"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={editPriceRupees}
+                        onChange={(e) => setEditPriceRupees(e.target.value)}
+                        placeholder="Price (₹)"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                      />
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = resolvedCatalog.find(
+                              (c) => c.id === editingItemId,
+                            );
+                            if (target) void saveEditItem(target);
+                          }}
+                          className="flex-1 rounded-lg bg-sky-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingItemId(null)}
+                          className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
             </div>
@@ -1274,6 +1458,13 @@ export function TenantPortalView({
                 className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs text-slate-300"
               >
                 Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void triggerWrapUp(false)}
+                className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200"
+              >
+                Export .XLS (Keep Data)
               </button>
               <button
                 type="button"

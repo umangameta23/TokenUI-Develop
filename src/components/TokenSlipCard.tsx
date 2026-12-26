@@ -23,6 +23,15 @@ function formatTokenTime(createdAt?: string): string {
   });
 }
 
+function sanitizeFilename(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "token"
+  );
+}
+
 export function TokenSlipCard({
   tenantName,
   handoffLabel,
@@ -30,6 +39,7 @@ export function TokenSlipCard({
   compact = false,
 }: TokenSlipCardProps) {
   const [copied, setCopied] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [showEcoNote, setShowEcoNote] = useState(false);
 
   const items = token.items ?? [];
@@ -70,6 +80,161 @@ export function TokenSlipCard({
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard permission unavailable
+    }
+  };
+
+  const handleDownloadSlip = () => {
+    setDownloading(true);
+    try {
+      const width = 520;
+      const itemLinesHeight = items.reduce(
+        (acc, item) => acc + (item.notes ? 44 : 28),
+        0,
+      );
+      const height = 410 + metaEntries.length * 24 + itemLinesHeight;
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.fillStyle = "#090d16";
+      ctx.fillRect(0, 0, width, height);
+
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 6]);
+      ctx.strokeRect(18, 18, width - 36, height - 36);
+      ctx.setLineDash([]);
+
+      let y = 58;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#34d399";
+      ctx.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText("DIGITAL KOT & TOKEN SLIP", width / 2, y);
+
+      y += 30;
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "700 24px system-ui, -apple-system, sans-serif";
+      ctx.fillText(tenantName, width / 2, y);
+
+      y += 22;
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(
+        `${handoffLabel ?? "Counter / Dispatch"} · ${token.serviceDate}${formattedTime ? ` · ${formattedTime}` : ""}`,
+        width / 2,
+        y,
+      );
+
+      y += 24;
+      ctx.strokeStyle = "#1e293b";
+      ctx.beginPath();
+      ctx.moveTo(36, y);
+      ctx.lineTo(width - 36, y);
+      ctx.stroke();
+
+      y += 42;
+      ctx.fillStyle = "#34d399";
+      ctx.font = "900 38px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(String(token.tokenCode), width / 2, y);
+
+      y += 26;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 13px system-ui, -apple-system, sans-serif";
+      ctx.fillText(
+        `${token.status}  ·  ${token.isPaid ? `PAID${token.paymentMethod ? ` (${token.paymentMethod})` : ""}` : "UNPAID"}  ·  ${token.isValidated ? "VERIFIED" : "UNVERIFIED"}`,
+        width / 2,
+        y,
+      );
+
+      y += 24;
+      ctx.beginPath();
+      ctx.moveTo(36, y);
+      ctx.lineTo(width - 36, y);
+      ctx.stroke();
+
+      ctx.textAlign = "left";
+      const drawRow = (label: string, value: string) => {
+        y += 24;
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "400 14px system-ui, -apple-system, sans-serif";
+        ctx.fillText(label, 40, y);
+
+        ctx.textAlign = "right";
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "600 14px system-ui, -apple-system, sans-serif";
+        ctx.fillText(value, width - 40, y);
+        ctx.textAlign = "left";
+      };
+
+      drawRow("Guest", token.customerName || "Walk-in");
+      for (const [k, v] of metaEntries) {
+        drawRow(k.charAt(0).toUpperCase() + k.slice(1), String(v));
+      }
+
+      if (items.length > 0) {
+        y += 18;
+        ctx.strokeStyle = "#1e293b";
+        ctx.beginPath();
+        ctx.moveTo(36, y);
+        ctx.lineTo(width - 36, y);
+        ctx.stroke();
+
+        for (const item of items) {
+          y += 28;
+          ctx.fillStyle = "#f1f5f9";
+          ctx.font = "500 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText(`${item.quantity}x ${item.itemName}`, 40, y);
+
+          ctx.textAlign = "right";
+          ctx.fillText(
+            formatRupees(item.unitPriceMinor * item.quantity),
+            width - 40,
+            y,
+          );
+          ctx.textAlign = "left";
+
+          if (item.notes) {
+            y += 16;
+            ctx.fillStyle = "#fcd34d";
+            ctx.font = "italic 12px system-ui, -apple-system, sans-serif";
+            ctx.fillText(`Note: ${item.notes}`, 56, y);
+          }
+        }
+      }
+
+      y += 22;
+      ctx.strokeStyle = "#334155";
+      ctx.beginPath();
+      ctx.moveTo(36, y);
+      ctx.lineTo(width - 36, y);
+      ctx.stroke();
+
+      y += 32;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "700 16px system-ui, -apple-system, sans-serif";
+      ctx.fillText("TOTAL", 40, y);
+
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#34d399";
+      ctx.font = "800 20px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(formatRupees(totalMinor), width - 40, y);
+
+      y += 42;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#6ee7b7";
+      ctx.font = "500 12px system-ui, -apple-system, sans-serif";
+      ctx.fillText("Paperless slip · Thank you for saving trees", width / 2, y);
+
+      const url = canvas.toDataURL("image/png");
+      const link = document.createElement("a");
+      link.download = `${sanitizeFilename(tenantName)}-${sanitizeFilename(token.tokenCode)}-slip.png`;
+      link.href = url;
+      link.click();
+    } finally {
+      window.setTimeout(() => setDownloading(false), 500);
     }
   };
 
@@ -186,20 +351,26 @@ export function TokenSlipCard({
 
       {/* Actions & Interactive Paperless Footer */}
       <div className="space-y-1.5 border-t border-dashed border-slate-800 pt-2 font-sans">
-        <div className="flex items-center justify-between gap-2">
-          {!compact ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => void handleCopy()}
-              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-emerald-500/50 hover:bg-slate-800"
+              onClick={handleDownloadSlip}
+              disabled={downloading}
+              className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[10px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
             >
-              {copied ? "✓ Copied" : "Copy Slip"}
+              {downloading ? "Saving..." : "↓ Download Slip"}
             </button>
-          ) : (
-            <span className="text-[10px] text-slate-400">
-              Show at {handoffLabel ?? "counter"}
-            </span>
-          )}
+            {!compact && (
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-emerald-500/50 hover:bg-slate-800"
+              >
+                {copied ? "✓ Copied" : "Copy Slip"}
+              </button>
+            )}
+          </div>
 
           <button
             type="button"
@@ -208,14 +379,14 @@ export function TokenSlipCard({
             title="Tap to see our paperless message"
           >
             <span>🌿</span>
-            <span>Save Paper · Save Trees</span>
+            <span>Paperless</span>
           </button>
         </div>
 
         {showEcoNote && (
           <p className="rounded-lg border border-emerald-500/20 bg-emerald-950/40 px-2.5 py-1.5 text-center text-[10px] leading-snug text-emerald-200/95">
-            Thank you for choosing a digital slip! You just skipped a thermal
-            receipt and helped keep our counters cleaner and greener.
+            Thank you for choosing a digital slip! Every digital token saves
+            paper and keeps counters moving faster.
           </p>
         )}
       </div>
