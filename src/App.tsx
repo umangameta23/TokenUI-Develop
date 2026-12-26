@@ -23,6 +23,11 @@ import type {
 type Surface = "customer" | "vendor" | "ops" | "tv";
 
 const AUTH_STORAGE_KEY = "tokenflow_auth_session";
+const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(
+    /\/+$/,
+    "",
+  ) || "http://localhost:5009";
 
 interface CustomerLocationFilter {
   lat?: number;
@@ -310,6 +315,11 @@ export function App() {
       // Keep current list on transient failures
     }
   }, [activeTenant, useScopedTokens]);
+
+  const refreshCatalog = useCallback(async (tenantId: string) => {
+    const items = await tokenFlowApi.getCatalog(tenantId, false);
+    setCatalog(items);
+  }, []);
 
   const syncCustomerTokens = useCallback(
     (tenantId: string, updater: (prev: TokenDto[]) => TokenDto[]) => {
@@ -911,6 +921,56 @@ export function App() {
     }
   };
 
+  const handleUpdateCatalogItem = async (
+    itemId: string,
+    payload: {
+      name: string;
+      category?: string;
+      unitPriceMinor: number;
+      isActive?: boolean;
+    },
+  ) => {
+    if (!activeTenant) return;
+
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (authSession?.token) {
+        headers.Authorization = `Bearer ${authSession.token}`;
+      }
+
+      const res = await fetch(
+        `${API_BASE}/api/tenants/${activeTenant.id}/catalog/${itemId}`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(payload),
+        },
+      );
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(
+          body || `Failed to update catalog item (${res.status}).`,
+        );
+      }
+
+      await refreshCatalog(activeTenant.id);
+      showToast(`Updated "${payload.name}" in catalog.`, "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update catalog item.";
+      setErrorMessage(msg);
+      showToast(msg, "error");
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleEnrollTenant = async (
     payload: EnrollTenantRequest,
   ): Promise<TenantDto | undefined> => {
@@ -1196,6 +1256,7 @@ export function App() {
               onEnrollTenant={handleEnrollTenant}
               onUpdatePlan={handleUpdatePlan}
               onToggleTenantActive={handleToggleTenantActive}
+              onTenantUpdated={loadTenantsForOps}
               authToken={authSession?.token}
             />
           ) : (
@@ -1227,6 +1288,7 @@ export function App() {
               onResetTokens={handleResetTokens}
               onRunWrapUp={handleRunWrapUp}
               onAddCatalogItem={handleAddCatalogItem}
+              onUpdateCatalogItem={handleUpdateCatalogItem}
               onToggleOpenStatus={(isOpen) =>
                 handleToggleTenantOpen(activeTenant.id, isOpen)
               }
@@ -1356,6 +1418,7 @@ export function App() {
               customerTokens={customerTokens}
               onCreateToken={handleCreateTokenFromQr}
               onClearLastToken={handleClearLastToken}
+              queueTokens={tokens}
             />
           </div>
         ) : (
